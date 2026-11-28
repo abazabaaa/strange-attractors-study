@@ -28,6 +28,7 @@ pub struct WasmStudyHandle {
     takens: TakensEmbedder,
     takens_tau: f64,
     takens_points: Vec<f32>,
+    takens_revision: u32,
     max_takens_points: usize,
     series_x: Vec<f32>,
     lyap: LyapunovEstimator,
@@ -73,6 +74,7 @@ impl WasmStudyHandle {
             takens: TakensEmbedder::new(&cfg, 4096),
             takens_tau: TakensEmbedder::default_tau(kind),
             takens_points: Vec::with_capacity(16_384 * 4),
+            takens_revision: 0,
             max_takens_points: 16_384,
             series_x: Vec::with_capacity(512),
             lyap: LyapunovEstimator::new(cfg),
@@ -144,6 +146,7 @@ impl WasmStudyHandle {
     pub fn set_takens_tau(&mut self, tau: f64) {
         self.takens_tau = tau.max(self.dt);
         self.takens.rebuild_all(self.takens_tau, &mut self.takens_points);
+        self.takens_revision = self.takens_revision.wrapping_add(1);
         self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
         self.telemetry[14] = self.takens_unfold_score;
     }
@@ -394,6 +397,7 @@ impl WasmStudyHandle {
                 let excess = self.takens_points.len() - max_takens_f;
                 self.takens_points.drain(0..excess);
             }
+            self.takens_revision = self.takens_revision.wrapping_add(1);
             if self.hero_crossings_uv.len() > MAX_HERO_CROSSINGS {
                 let excess = self.hero_crossings_uv.len() - MAX_HERO_CROSSINGS;
                 self.hero_crossings_uv.drain(0..excess);
@@ -689,6 +693,11 @@ pub unsafe extern "C" fn study_takens_ptr(ptr: *const WasmStudyHandle) -> *const
 #[no_mangle]
 pub unsafe extern "C" fn study_takens_count(ptr: *const WasmStudyHandle) -> u32 {
     ptr.as_ref().map(|h| (h.takens_points.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_takens_revision(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| h.takens_revision).unwrap_or(0)
 }
 
 #[no_mangle]

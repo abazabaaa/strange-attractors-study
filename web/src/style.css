@@ -238,9 +238,12 @@ body,
   min-height: 0;
   background: var(--bg);
   cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-.viewport:active {
+.viewport.is-grabbing {
   cursor: grabbing;
 }
 
@@ -313,7 +316,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 5px;
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .goal-chip {
@@ -392,6 +395,36 @@ body,
   transform: scale(1.04);
 }
 
+.view-presets {
+  position: absolute;
+  bottom: 12px;
+  right: 12px;
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: rgba(9, 14, 26, 0.72);
+  backdrop-filter: blur(6px);
+  border: 1px solid var(--border);
+}
+
+.preset-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.preset-btn:hover {
+  color: var(--text);
+  border-color: rgba(56, 232, 255, 0.45);
+  background: rgba(56, 232, 255, 0.12);
+}
+
 .bottom-strip {
   height: 188px;
   flex-shrink: 0;
@@ -412,6 +445,7 @@ body,
 
 .bif-box canvas {
   cursor: ew-resize;
+  touch-action: none;
 }
 
 .poincare-box {
@@ -419,7 +453,23 @@ body,
 }
 
 .poincare-box canvas {
-  cursor: crosshair;
+  cursor: grab;
+  touch-action: none;
+}
+
+.poincare-box canvas.is-grabbing {
+  cursor: grabbing;
+}
+
+.panel-overlay-btn.subtle {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
+
+.panel-overlay-btn.subtle:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .takens-bottom-box {

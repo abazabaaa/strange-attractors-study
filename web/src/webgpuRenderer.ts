@@ -263,6 +263,12 @@ export class WebGpuAttractorRenderer {
     this.fallbackRing = new Float32Array(65_536 * 4);
     this.ringHead = 0;
     this.ringCount = 0;
+    this.probeHead = 0;
+    this.probeCount = 0;
+    this.visibleAccumPoints = 0;
+    this.width = 0;
+    this.height = 0;
+    this.needsClear = true;
     this.backend = "canvas2d";
     this.resize(
       this.cssW || this.canvas.clientWidth || 1280,

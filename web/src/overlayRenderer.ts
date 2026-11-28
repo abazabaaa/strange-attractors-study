@@ -32,6 +32,7 @@ export interface OverlayState {
   pulsePhase?: number;
   showOrbitHint?: boolean;
   showCantorReticle?: boolean;
+  ringOrigin2d?: [number, number];
 }
 
 const FIXED_POINT_LABELS: Record<AttractorKind, string[]> = {
@@ -50,6 +51,7 @@ export class OverlayRenderer {
   private sparkAge = 1;
   private sparkPos: [number, number, number] = [0, 0, 0];
   private lastReticleScreen: [number, number] | null = null;
+  private lastReticlePillRect: [number, number, number, number] | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -70,9 +72,17 @@ export class OverlayRenderer {
     this.canvas.height = Math.round(h * dpr);
   }
 
-  /** Returns the current screen-space center of the Hénon Cantor dive reticle (if visible). */
-  getCantorReticleScreen(): [number, number] | null {
-    return this.lastReticleScreen;
+  /** Returns true if screen coordinates (lx, ly) hit the Hénon Cantor reticle OR its label pill. */
+  hitTestCantorReticle(lx: number, ly: number): boolean {
+    if (this.lastReticleScreen) {
+      const [sx, sy] = this.lastReticleScreen;
+      if (Math.hypot(lx - sx, ly - sy) <= 30) return true;
+    }
+    if (this.lastReticlePillRect) {
+      const [rx, ry, rw, rh] = this.lastReticlePillRect;
+      if (lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh) return true;
+    }
+    return false;
   }
 
   render(state: OverlayState): void {
@@ -141,9 +151,10 @@ export class OverlayRenderer {
       Math.abs(state.params[0] - 1.4) < 0.05 &&
       Math.abs(state.params[1] - 0.3) < 0.05;
     if (state.showCantorReticle && isClassicHenon && !state.takensMode && camera.zoom2d < 6) {
-      this.drawCantorReticle(camera, mvp, phase);
+      this.drawCantorReticle(camera, mvp, phase, state.ringOrigin2d ?? [0, 0]);
     } else {
       this.lastReticleScreen = null;
+      this.lastReticlePillRect = null;
     }
 
     // Diegetic affordance: gentle animated 3D orbit ring cue (disappears once user drags)
@@ -188,13 +199,19 @@ export class OverlayRenderer {
     ctx.restore();
   }
 
-  private drawCantorReticle(camera: StudyCamera, mvp: Float32Array, phase: number): void {
-    // Remember: in centered2d Hénon mode, coordinates are offset relative to camera.center2d
-    const relX = HENON_CANTOR_TARGET[0] - camera.center2d[0];
-    const relY = HENON_CANTOR_TARGET[1] - camera.center2d[1];
+  private drawCantorReticle(
+    camera: StudyCamera,
+    mvp: Float32Array,
+    phase: number,
+    ringOrigin2d: [number, number]
+  ): void {
+    // Coordinates in centered2d Hénon mode are packed relative to ringOrigin2d
+    const relX = HENON_CANTOR_TARGET[0] - ringOrigin2d[0];
+    const relY = HENON_CANTOR_TARGET[1] - ringOrigin2d[1];
     const pt = camera.projectToScreen([relX, relY, 0], mvp, this.cssW, this.cssH);
     if (!pt) {
       this.lastReticleScreen = null;
+      this.lastReticlePillRect = null;
       return;
     }
     this.lastReticleScreen = pt;
@@ -203,31 +220,30 @@ export class OverlayRenderer {
     const ctx = this.ctx;
 
     ctx.save();
-    // Outer pulsing target ring
     ctx.beginPath();
     ctx.arc(sx, sy, 18 + pulse * 10, 0, Math.PI * 2);
     ctx.strokeStyle = `rgba(56, 232, 255, ${(0.35 + 0.45 * (1 - pulse)).toFixed(2)})`;
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    // Inner crisp optical reticle
     ctx.beginPath();
     ctx.arc(sx, sy, 11, 0, Math.PI * 2);
     ctx.strokeStyle = "#ffd56b";
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
-    // Label pill pointing to the click-to-dive target
     const lbl = "◎ Click to Dive Into Cantor Layers";
     ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     const tw = ctx.measureText(lbl).width;
     const lx = Math.min(this.cssW - tw - 22, sx + 22);
     const ly = Math.max(36, sy - 8);
+    const pillRect: [number, number, number, number] = [lx - 7, ly - 13, tw + 14, 20];
+    this.lastReticlePillRect = pillRect;
     ctx.fillStyle = "rgba(9, 14, 26, 0.86)";
     ctx.strokeStyle = "rgba(255, 213, 107, 0.65)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(lx - 7, ly - 13, tw + 14, 20, 6);
+    ctx.roundRect(pillRect[0], pillRect[1], pillRect[2], pillRect[3], 6);
     ctx.fill();
     ctx.stroke();
 

@@ -1,7 +1,10 @@
-// Interactive high-DPI Bifurcation + Lyapunov lambda_1(param) diagram with
-// unmistakable diegetic affordances: glowing golden diamond drag handle (◀ ◆ ▶),
-// live Period/Chaos badge, non-overlapping Feigenbaum markers, and hover feedback.
+// Interactive high-DPI Bifurcation + Lyapunov lambda_1(param) diagram with:
+// - Shared SurfaceGestureController (pointer ID ownership, cancel/blur/buttons===0 safety)
+// - Deduplicated scrub callbacks (zero repeated rebuilds at clamped endpoints!)
+// - Visual endpoint wall feedback (dimmed ◀/▶ chevron + glowing edge cue at min/max)
+// - Glowing golden diamond scrubber handle (◀ ◆ ▶) & non-overlapping Feigenbaum markers.
 
+import { SurfaceGestureController } from "../gestureController";
 import { ATTRACTORS, canvasXToParam, paramToCanvasX } from "../studyConfig";
 import { AttractorKind, BifurcationData } from "../wasmBridge";
 
@@ -19,6 +22,7 @@ export class BifurcationPanel {
   private dragging = false;
   private hovering = false;
   private lastData: BifurcationData | null = null;
+  private lastEmittedParam = NaN;
   private onScrub: (param: number) => void;
 
   constructor(canvas: HTMLCanvasElement, onScrub: (param: number) => void) {
@@ -31,7 +35,7 @@ export class BifurcationPanel {
   }
 
   private bindEvents(): void {
-    const scrubAt = (clientX: number) => {
+    const scrubAt = (clientX: number, forceEmit = false) => {
       if (!this.lastData) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = clientX - rect.left;
@@ -43,6 +47,11 @@ export class BifurcationPanel {
         PAD_L,
         PAD_R
       );
+      // Deduplicate clamped endpoints and vertical-only motion to avoid wasteful WASM rebuilds
+      if (!forceEmit && Number.isFinite(this.lastEmittedParam) && Math.abs(p - this.lastEmittedParam) < 1e-4) {
+        return;
+      }
+      this.lastEmittedParam = p;
       this.onScrub(p);
     };
 
@@ -52,17 +61,25 @@ export class BifurcationPanel {
     this.canvas.addEventListener("pointerleave", () => {
       this.hovering = false;
     });
-    this.canvas.addEventListener("pointerdown", (e) => {
-      this.dragging = true;
-      this.canvas.setPointerCapture(e.pointerId);
-      scrubAt(e.clientX);
-    });
-    this.canvas.addEventListener("pointermove", (e) => {
-      if (!this.dragging) return;
-      scrubAt(e.clientX);
-    });
-    this.canvas.addEventListener("pointerup", () => {
-      this.dragging = false;
+
+    new SurfaceGestureController(this.canvas, {
+      onStart: (clientX, clientY) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const ly = clientY - rect.top;
+        // Ignore clicks strictly inside the top badge header unless near the diamond handle rail
+        if (ly < PAD_T - 12) return;
+        this.dragging = true;
+        this.lastEmittedParam = NaN;
+        scrubAt(clientX, true);
+      },
+      onDrag: ({ clientX }) => {
+        if (!this.dragging) return;
+        scrubAt(clientX, false);
+      },
+      onEnd: () => {
+        this.dragging = false;
+        this.lastEmittedParam = NaN;
+      },
     });
   }
 
@@ -83,7 +100,7 @@ export class BifurcationPanel {
     data: BifurcationData,
     params: [number, number, number],
     progress: number,
-    detectedPeriod = 0,
+    detectedPeriod = -1,
     pulsePhase = 0,
     highlightHandle = false
   ): void {
@@ -103,21 +120,34 @@ export class BifurcationPanel {
     const lyapTop = PAD_T + bifH + 8;
     const lyapH = Math.max(22, plotH - bifH - 8);
 
-    // Subtle track frame
-    ctx.strokeStyle = this.hovering || this.dragging ? "rgba(255, 213, 107, 0.3)" : "rgba(148, 163, 184, 0.16)";
+    const { paramMin, paramMax, valMin, valMax, points, lyapunov } = data;
+    const valSpan = Math.max(valMax - valMin, 1e-6);
+    const atMin = currentParam <= paramMin + 1e-4;
+    const atMax = currentParam >= paramMax - 1e-4;
+
+    ctx.strokeStyle =
+      this.hovering || this.dragging ? "rgba(255, 213, 107, 0.3)" : "rgba(148, 163, 184, 0.16)";
     ctx.lineWidth = 1;
     ctx.strokeRect(PAD_L, PAD_T, plotW, bifH);
 
+    // Subtle visual endpoint limit bar so dragging to min/max clearly signals the range wall
+    if (this.dragging && (atMin || atMax)) {
+      const ex = atMin ? PAD_L : PAD_L + plotW;
+      ctx.strokeStyle = "rgba(255, 213, 107, 0.85)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(ex, PAD_T);
+      ctx.lineTo(ex, lyapTop + lyapH);
+      ctx.stroke();
+    }
+
     ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(PAD_L, lyapTop - 4);
     ctx.lineTo(PAD_L + plotW, lyapTop - 4);
     ctx.stroke();
 
-    const { paramMin, paramMax, valMin, valMax, points, lyapunov } = data;
-    const valSpan = Math.max(valMax - valMin, 1e-6);
-
-    // Staggered non-overlapping Feigenbaum markers (only when Rossler a,b are classic 0.2, 0.2)
     const showFeigenbaum =
       kind === 1 &&
       meta.feigenbaumMarkers &&
@@ -135,13 +165,11 @@ export class BifurcationPanel {
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.fillStyle = "rgba(255, 213, 107, 0.82)";
-        // Stagger odd/even labels vertically so P8 and Chaos NEVER overlap
         const ly = PAD_T + (idx % 2 === 0 ? 11 : 22);
         ctx.fillText(m.label, mx + 3, ly);
       });
     }
 
-    // Bifurcation points
     ctx.fillStyle = "rgba(56, 232, 255, 0.48)";
     for (let i = 0; i < points.length; i += 2) {
       const p = points[i];
@@ -153,12 +181,10 @@ export class BifurcationPanel {
       ctx.fillRect(sx, sy, 1.4, 1.4);
     }
 
-    // Lyapunov lambda_1(param) strip
     const lMin = -0.6;
     const lMax = kind === 0 ? 1.4 : kind === 1 ? 0.25 : 0.6;
     const zeroY = lyapTop + (1 - (0 - lMin) / (lMax - lMin)) * lyapH;
 
-    // Subtle shaded chaotic region above zero
     ctx.fillStyle = "rgba(255, 92, 124, 0.05)";
     ctx.fillRect(PAD_L, lyapTop, plotW, Math.max(0, zeroY - lyapTop));
 
@@ -192,7 +218,6 @@ export class BifurcationPanel {
       }
     }
 
-    // Active glowing golden vertical scrubber line + diegetic ◀ ◆ ▶ handle!
     const curX = paramToCanvasX(currentParam, paramMin, paramMax, this.cssW, PAD_L, PAD_R);
     ctx.save();
     ctx.strokeStyle = this.dragging ? "#fff2b2" : "#ffd56b";
@@ -202,7 +227,6 @@ export class BifurcationPanel {
     ctx.lineTo(curX, lyapTop + lyapH);
     ctx.stroke();
 
-    // Pulsing halo ring around the golden diamond handle to invite dragging
     const pulse = 0.5 + 0.5 * Math.sin(pulsePhase * 4.5);
     if (highlightHandle || this.hovering || this.dragging) {
       ctx.beginPath();
@@ -212,7 +236,6 @@ export class BifurcationPanel {
       ctx.stroke();
     }
 
-    // Tactile diamond thumb ◆ at top of scrubber rail
     const r = this.dragging ? 7.5 : 6.2;
     ctx.beginPath();
     ctx.moveTo(curX, PAD_T - r);
@@ -226,15 +249,15 @@ export class BifurcationPanel {
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Subtle ◀ ▶ chevrons beside handle signaling horizontal drag affordance
+    // Directional drag chevrons (dim side that has reached range wall!)
     const chevOff = r + 5 + (highlightHandle ? pulse * 2.5 : 0);
-    ctx.fillStyle = "rgba(255, 224, 130, 0.85)";
     ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = atMin ? "rgba(148, 163, 184, 0.25)" : "rgba(255, 224, 130, 0.85)";
     ctx.fillText("◀", curX - chevOff - 6, PAD_T + 3);
+    ctx.fillStyle = atMax ? "rgba(148, 163, 184, 0.25)" : "rgba(255, 224, 130, 0.85)";
     ctx.fillText("▶", curX + chevOff, PAD_T + 3);
     ctx.restore();
 
-    // Compact header + live Period/Chaos pill
     ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "#cbd5e1";
     ctx.fillText(`${meta.sweptSymbol} = ${currentParam.toFixed(2)}`, PAD_L, 15);

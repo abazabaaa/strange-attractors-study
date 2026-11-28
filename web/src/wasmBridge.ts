@@ -60,6 +60,7 @@ interface WasmExports extends WebAssembly.Exports {
   study_poincare_plane_ptr(ptr: number): number;
   study_takens_ptr(ptr: number): number;
   study_takens_count(ptr: number): number;
+  study_takens_revision(ptr: number): number;
   study_series_ptr(ptr: number): number;
   study_series_len(ptr: number): number;
   study_twin_a_ptr(ptr: number): number;
@@ -174,6 +175,10 @@ export class StudyWasmBridge {
     const count = this.ex.study_takens_count(this.ptr);
     const ptr = this.ex.study_takens_ptr(this.ptr);
     return this.f32View(ptr, count * 4);
+  }
+
+  getTakensRevision(): number {
+    return this.ex.study_takens_revision(this.ptr);
   }
 
   getSeriesX(): Float32Array {

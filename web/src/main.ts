@@ -3,7 +3,8 @@
 // progressive per-level panel disclosure, and 15 real-telemetry mastery stars.
 
 import "./style.css";
-import { StudyCamera } from "./camera";
+import { StudyCamera, ViewPreset } from "./camera";
+import { SurfaceGestureController } from "./gestureController";
 import { OverlayRenderer } from "./overlayRenderer";
 import { BifurcationPanel } from "./panels/bifurcationPanel";
 import { DivergencePanel } from "./panels/divergencePanel";
@@ -59,7 +60,9 @@ async function boot(): Promise<void> {
   const goalsHud = document.getElementById("goals-hud") as HTMLDivElement;
   const unlockToast = document.getElementById("unlock-toast") as HTMLDivElement;
   const btnCantorDive = document.getElementById("btn-cantor-dive") as HTMLButtonElement;
+  const viewPresetsBar = document.getElementById("view-presets") as HTMLDivElement;
   const btnBifSweep = document.getElementById("btn-bif-sweep") as HTMLButtonElement;
+  const btnPoincareFit = document.getElementById("btn-poincare-fit") as HTMLButtonElement;
 
   const btnReplay = document.getElementById("btn-replay") as HTMLButtonElement;
   const btnModeToggle = document.getElementById("btn-mode-toggle") as HTMLButtonElement;
@@ -119,14 +122,16 @@ async function boot(): Promise<void> {
   let paused = false;
   let clearNext = true;
   let resetRingNext = true;
-  let lastView2dCx = 0;
-  let lastView2dCy = 0;
+  // Persistent f64 ring origin for Hénon 2D so panning NEVER erases the 524k GPU ring!
+  let ringOrigin2d: [number, number] = [0, 0];
   let bifurcRemaining = 0;
   let bifurcDirty = true;
   let panelsDirty = true;
-  let lastTakensLen = -1;
+  let lastTakensRev = -1;
   let lastAppliedSwept = NaN;
   let lastAppliedTau = NaN;
+  let pendingScrubParam: number | null = null;
+  let pendingScrubFromUser = false;
 
   // Real user engagement tracking for Mastery Game stars
   let userOrbitRadians = 0;
@@ -145,25 +150,41 @@ async function boot(): Promise<void> {
   const sliderInputs: HTMLInputElement[] = [];
   const sliderReadouts: HTMLSpanElement[] = [];
 
-  function syncView2d(): void {
-    if (kind === 2 && !takensMode) {
-      const rect = viewport.getBoundingClientRect();
-      const aspect = rect.width / Math.max(rect.height, 1);
-      if (
-        Math.abs(camera.center2d[0] - lastView2dCx) > 1e-12 ||
-        Math.abs(camera.center2d[1] - lastView2dCy) > 1e-12
-      ) {
-        lastView2dCx = camera.center2d[0];
-        lastView2dCy = camera.center2d[1];
-        resetRingNext = true;
-      }
-      wasm.setView2d(
-        camera.center2d[0],
-        camera.center2d[1],
-        aspect / camera.zoom2d,
-        1.0 / camera.zoom2d
-      );
+  /**
+   * Synchronize Hénon 2D f64 culling bounds with WASM.
+   * When `allowReanchor` is true (and not paused), re-centers `ringOrigin2d` ONLY when
+   * the user has panned/zoomed far enough from the current origin that newly exposed
+   * high-zoom Cantor regions need fresh f64-centered points. During active drags or while
+   * paused, `ringOrigin2d` stays locked so the 524k GPU ring is NEVER erased!
+   */
+  function syncView2d(allowReanchor = false, forceResetOrigin = false): void {
+    if (kind !== 2 || takensMode) return;
+    const rect = viewport.getBoundingClientRect();
+    const aspect = rect.width / Math.max(rect.height, 1);
+    const halfW = aspect / camera.zoom2d;
+    const halfH = 1.0 / camera.zoom2d;
+
+    if (forceResetOrigin) {
+      ringOrigin2d = [camera.center2d[0], camera.center2d[1]];
+      resetRingNext = true;
+      wasm.setView2d(ringOrigin2d[0], ringOrigin2d[1], halfW, halfH);
+      return;
     }
+
+    const driftX = Math.abs(camera.center2d[0] - ringOrigin2d[0]);
+    const driftY = Math.abs(camera.center2d[1] - ringOrigin2d[1]);
+    if (allowReanchor && !paused && (driftX > halfW * 0.85 || driftY > halfH * 0.85)) {
+      ringOrigin2d = [camera.center2d[0], camera.center2d[1]];
+      resetRingNext = true;
+    }
+
+    // Pad culling box to cover both ringOrigin2d and current camera view so streaming points fill edges
+    wasm.setView2d(
+      ringOrigin2d[0],
+      ringOrigin2d[1],
+      halfW + driftX * 1.1,
+      halfH + driftY * 1.1
+    );
   }
 
   function startBifurcationSweep(): void {
@@ -176,12 +197,17 @@ async function boot(): Promise<void> {
     wasm.setConfig(kind, params[0], params[1], params[2]);
     wasm.setTakensTau(tau);
     wasm.resetTwin(eps0);
-    syncView2d();
-    lastTakensLen = -1;
+    syncView2d(false, true);
+    lastTakensRev = -1;
     clearNext = true;
     resetRingNext = true;
     panelsDirty = true;
     poincareDirty = true;
+    if (paused) {
+      // Keep viewport populated when scrubbing parameters while paused
+      wasm.stepBatch(kind === 2 ? 48000 : 32000, 0);
+      sweptResetFrames = 1;
+    }
     if (resetBifurcation) {
       startBifurcationSweep();
     } else {
@@ -198,19 +224,24 @@ async function boot(): Promise<void> {
     const idx = meta.sweptIndex;
     const spec = meta.params[idx];
     const clamped = clampParam(spec, value);
-    // Avoid churning 157 full resets per sweep; quantize scripted updates to 0.035 steps
-    const quantTol = fromUser ? 0.002 : 0.035;
-    if (!fromUser && Math.abs(clamped - lastAppliedSwept) < quantTol) return;
+    const quantTol = fromUser ? 1e-4 : 0.035;
+    if (Number.isFinite(lastAppliedSwept) && Math.abs(clamped - lastAppliedSwept) < quantTol) {
+      return;
+    }
     lastAppliedSwept = clamped;
     params[idx] = clamped;
     if (sliderInputs[idx]) sliderInputs[idx].value = String(clamped);
     if (sliderReadouts[idx]) sliderReadouts[idx].textContent = clamped.toFixed(spec.step < 0.05 ? 3 : 2);
-    sweptResetFrames = 2; // immediately seed 65k dense points so picture never flickers sparse!
+    sweptResetFrames = 2;
     applyConfig(false);
   }
 
   const bifurcationPanel = new BifurcationPanel(bifCanvas, (scrubbed) => {
-    setSweptParamLive(scrubbed, true);
+    // Coalesce rapid pointer drags to at most 1 WASM config apply per animation frame!
+    choreographer.cancel();
+    pendingScrubParam = scrubbed;
+    pendingScrubFromUser = true;
+    bifurcDirty = true;
   });
 
   function syncTauControls(): void {
@@ -239,7 +270,7 @@ async function boot(): Promise<void> {
     tau = clamped;
     syncTauControls();
     wasm.setTakensTau(tau);
-    lastTakensLen = -1;
+    lastTakensRev = -1;
     panelsDirty = true;
     if (takensMode) {
       clearNext = true;
@@ -297,17 +328,18 @@ async function boot(): Promise<void> {
     });
     const showDive = kind === 2 && !takensMode && (activeLevelId === "slice" || activeLevelId === "lab");
     btnCantorDive.classList.toggle("hidden", !showDive);
+    // Show 3D orientation quick-views (Home / Top / Edge) whenever camera is in 3D mode
+    viewPresetsBar.classList.toggle("hidden", kind === 2 && !takensMode);
   }
 
   function updateTakensToggleUI(): void {
     btnModeToggle.textContent = takensMode ? "Takens 3D" : "Phase 3D";
     btnModeToggle.classList.toggle("active", takensMode);
     camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
-    syncView2d();
-    lastTakensLen = -1;
+    syncView2d(false, true);
+    lastTakensRev = -1;
     resetRingNext = true;
     clearNext = true;
-    // If switching back to Phase 3D while paused, seed one immediate batch so viewport never blanks!
     if (paused && !takensMode) {
       wasm.stepBatch(kind === 2 ? 48000 : 32000, 0);
       sweptResetFrames = 1;
@@ -397,6 +429,7 @@ async function boot(): Promise<void> {
     takensMode = def.takensMode;
 
     rebuildParameterControls();
+    poincarePanel.resetView();
     updateTakensToggleUI();
     applyConfig(true);
     applyProgressiveLayout(def.id);
@@ -500,8 +533,21 @@ async function boot(): Promise<void> {
     choreographer.cancel();
     camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
     poincarePanel.resetView();
-    syncView2d();
+    syncView2d(false, true);
     clearNext = true;
+  });
+
+  btnPoincareFit.addEventListener("click", () => {
+    poincarePanel.fitView();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      choreographer.cancel();
+      const preset = btn.dataset.preset as ViewPreset;
+      camera.setPreset(preset);
+      clearNext = true;
+    });
   });
 
   btnResetParams.addEventListener("click", () => {
@@ -534,90 +580,93 @@ async function boot(): Promise<void> {
   tauSlider.addEventListener("input", () => setTauLive(Number(tauSlider.value), true));
   tauBottomSlider.addEventListener("input", () => setTauLive(Number(tauBottomSlider.value), true));
 
-  // Viewport pointer interactions (immediately yields choreography to user!)
-  let dragging = false;
-  let panMode = false;
-  let lastX = 0;
-  let lastY = 0;
-  let pointerDownX = 0;
-  let pointerDownY = 0;
-
-  viewport.addEventListener("contextmenu", (e) => e.preventDefault());
-  viewport.addEventListener("pointerdown", (e) => {
-    // Never capture pointer clicks meant for floating buttons or HUD controls inside viewport!
-    if ((e.target as HTMLElement | null)?.closest("button, input, .goals-hud, .story-pill")) {
-      return;
-    }
-    const rect = viewport.getBoundingClientRect();
-    const lx = e.clientX - rect.left;
-    const ly = e.clientY - rect.top;
-
-    // Clicking directly on the pulsing Hénon Cantor reticle triggers the 60fps fractal dive!
-    const reticle = overlay.getCantorReticleScreen();
-    if (reticle && Math.hypot(lx - reticle[0], ly - reticle[1]) <= 34) {
-      paused = false;
-      btnPause.textContent = "Pause";
-      btnPause.classList.remove("active");
-      choreographer.start("henon_dive", 2);
-      return;
-    }
-
-    choreographer.cancel();
-    dragging = true;
-    panMode = e.button === 2 || e.shiftKey;
-    lastX = e.clientX;
-    lastY = e.clientY;
-    pointerDownX = e.clientX;
-    pointerDownY = e.clientY;
-    viewport.setPointerCapture(e.pointerId);
-  });
-  viewport.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
-    const dx = e.clientX - lastX;
-    const dy = e.clientY - lastY;
-    lastX = e.clientX;
-    lastY = e.clientY;
-    if (Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) > 4) {
-      hasDraggedOnce = true;
-    }
-    const h = viewport.clientHeight || 720;
-    if (panMode) {
-      camera.pan(dx, dy, h);
-    } else {
-      camera.orbit(dx, dy, h);
-      if (camera.mode === "3d") {
-        userOrbitRadians += Math.hypot(dx, dy) * 0.0065;
-      }
-    }
-    syncView2d();
-    clearNext = true;
-  });
-  viewport.addEventListener("pointerup", () => {
-    dragging = false;
-  });
-  viewport.addEventListener(
-    "wheel",
-    (e) => {
-      e.preventDefault();
+  // Unified viewport gesture controller (quaternion trackball, screen-basis pan,
+  // multi-touch pinch/pan, macOS trackpad wheel normalization, tap-only reticle dive)
+  const viewportGesture = new SurfaceGestureController(viewport, {
+    shouldIgnoreTarget: (target) =>
+      Boolean((target as HTMLElement | null)?.closest("button, input, .view-presets")),
+    onStart: () => {
       choreographer.cancel();
+      camera.stopInertia();
+    },
+    onDrag: ({ dx, dy, panMode, dtSec }) => {
+      if (Math.hypot(dx, dy) > 0.5) hasDraggedOnce = true;
+      const w = viewport.clientWidth || 1280;
+      const h = viewport.clientHeight || 720;
+      if (panMode) {
+        camera.pan(dx, dy, h);
+      } else {
+        const rotatedRad = camera.orbit(dx, dy, w, h, dtSec);
+        userOrbitRadians += rotatedRad;
+      }
+      // Never reset ringOrigin2d during active drag so Hénon 524k ring glides smoothly!
+      syncView2d(false, false);
+      clearNext = true;
+    },
+    onPinchPan: (cdx, cdy, scale, cx, cy) => {
+      choreographer.cancel();
+      hasDraggedOnce = true;
       const rect = viewport.getBoundingClientRect();
-      const ndcX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
-      const ndcY = 1 - ((e.clientY - rect.top) / Math.max(rect.height, 1)) * 2;
+      const ndcX = ((cx - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+      const ndcY = 1 - ((cy - rect.top) / Math.max(rect.height, 1)) * 2;
       const aspect = rect.width / Math.max(rect.height, 1);
-      camera.zoom(Math.exp(e.deltaY * 0.0014), ndcX, ndcY, aspect);
+      camera.pan(cdx, cdy, rect.height || 720);
+      camera.zoom(scale, ndcX, ndcY, aspect);
+      if (kind === 2 && !takensMode && camera.zoom2d > 4) userZoomedHenon = true;
+      syncView2d(false, false);
+      clearNext = true;
+    },
+    onTap: (clientX, clientY) => {
+      const rect = viewport.getBoundingClientRect();
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      if (overlay.hitTestCantorReticle(lx, ly)) {
+        paused = false;
+        btnPause.textContent = "Pause";
+        btnPause.classList.remove("active");
+        choreographer.start("henon_dive", 2);
+      }
+    },
+    onEnd: () => {
+      // On drag release, allow progressive f64 re-anchoring if Hénon drifted far while running
+      syncView2d(true, false);
+    },
+    onWheel: ({ deltaX, deltaY, isPinch, clientX, clientY }) => {
+      choreographer.cancel();
+      camera.stopInertia();
+      const rect = viewport.getBoundingClientRect();
+      const ndcX = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+      const ndcY = 1 - ((clientY - rect.top) / Math.max(rect.height, 1)) * 2;
+      const aspect = rect.width / Math.max(rect.height, 1);
+
+      if (kind === 2 && !takensMode && !isPinch && Math.abs(deltaX) > Math.abs(deltaY) * 1.15) {
+        // Horizontal two-finger trackpad scroll pans 2D Hénon cleanly
+        camera.pan(-deltaX, -deltaY, rect.height || 720);
+        syncView2d(true, false);
+        clearNext = true;
+        return;
+      }
+      if (camera.mode === "3d" && !isPinch && Math.abs(deltaX) > Math.abs(deltaY) * 1.4) {
+        // Horizontal two-finger trackpad swipe gently turns the 3D attractor instead of no-op
+        const rotatedRad = camera.orbit(-deltaX * 0.75, 0, rect.width || 1280, rect.height || 720);
+        userOrbitRadians += rotatedRad;
+        clearNext = true;
+        return;
+      }
+      const gain = isPinch ? 0.0085 : 0.0014;
+      camera.zoom(Math.exp(deltaY * gain), ndcX, ndcY, aspect);
       if (kind === 2 && !takensMode && camera.zoom2d > 4) {
         userZoomedHenon = true;
       }
-      syncView2d();
+      syncView2d(true, false);
       clearNext = true;
     },
-    { passive: false }
-  );
-  viewport.addEventListener("dblclick", () => {
-    choreographer.cancel();
-    camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
-    syncView2d();
-    clearNext = true;
+    onDoubleClick: () => {
+      choreographer.cancel();
+      camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
+      syncView2d(false, true);
+      clearNext = true;
+    },
   });
 
   function resizeAll(): void {
@@ -660,7 +709,15 @@ async function boot(): Promise<void> {
     lastFrameMs = nowMs;
     const pulsePhase = nowMs * 0.001;
 
-    // 1. Tick Story Choreographer (zero-flicker camera flights, parameter sweeps, tau unfold, Henon dive)
+    // 0. Apply any coalesced bifurcation scrub request (at most 1 WASM rebuild per frame!)
+    if (pendingScrubParam !== null) {
+      const targetVal = pendingScrubParam;
+      const fromUser = pendingScrubFromUser;
+      pendingScrubParam = null;
+      setSweptParamLive(targetVal, fromUser);
+    }
+
+    // 1. Tick Story Choreographer OR smooth inertial camera damping
     const choreo = paused
       ? { active: false, demo: null, progress: 1, caption: "", densityGain: 1, twinSpeed: 1 }
       : choreographer.tick(dtSec);
@@ -670,24 +727,22 @@ async function boot(): Promise<void> {
       storyCaption.textContent = choreo.caption;
       storyProgressBar.style.width = `${(choreo.progress * 100).toFixed(1)}%`;
 
-      if (choreo.yaw !== undefined) {
-        camera.yaw = choreo.yaw;
+      if (choreo.yaw !== undefined || choreo.pitch !== undefined || choreo.distance !== undefined) {
+        camera.setSphericalPose(
+          choreo.yaw ?? 0.68,
+          choreo.pitch ?? 0.34,
+          choreo.distance
+        );
         clearNext = true;
       }
-      if (choreo.pitch !== undefined) {
-        camera.pitch = choreo.pitch;
-        clearNext = true;
-      }
-      if (choreo.distance !== undefined) {
-        camera.distance = choreo.distance;
-        clearNext = true;
-      }
-      if (choreo.center2d !== undefined) {
-        camera.center2d = [choreo.center2d[0], choreo.center2d[1]];
-      }
-      if (choreo.zoom2d !== undefined) {
-        camera.zoom2d = choreo.zoom2d;
-        syncView2d();
+      if (choreo.center2d !== undefined || choreo.zoom2d !== undefined) {
+        if (choreo.center2d !== undefined) {
+          camera.center2d = [choreo.center2d[0], choreo.center2d[1]];
+        }
+        if (choreo.zoom2d !== undefined) {
+          camera.zoom2d = choreo.zoom2d;
+        }
+        syncView2d(true, false);
         clearNext = true;
       }
       if (choreo.sweptParam !== undefined) {
@@ -702,6 +757,9 @@ async function boot(): Promise<void> {
       storyPill.classList.remove("playing");
       storyProgressBar.style.width = "0%";
       btnBifSweep.textContent = "▶ Sweep";
+      if (camera.stepDamping(dtSec, viewportGesture.isDragging())) {
+        clearNext = true;
+      }
     }
 
     // Highlight diegetic affordance cards & bottom tau dock gently
@@ -710,9 +768,9 @@ async function boot(): Promise<void> {
     cardTakens.classList.toggle("highlight-glow", highlightTau);
     tauDock.classList.toggle("highlight-glow", highlightTau);
 
-    // 2. Incremental non-blocking bifurcation sweep
-    if (bifurcRemaining > 0) {
-      bifurcRemaining = wasm.stepBifurcation(6);
+    // 2. Incremental non-blocking bifurcation sweep (only run when bifurcation panel is visible!)
+    if (!bifBox.classList.contains("hidden") && bifurcRemaining > 0) {
+      bifurcRemaining = wasm.stepBifurcation(4);
       bifurcDirty = true;
     }
 
@@ -752,11 +810,12 @@ async function boot(): Promise<void> {
     // 4. Render WebGPU HDR density field (or zero-flicker 524k ring reprojection)
     const rect = viewport.getBoundingClientRect();
     const aspect = rect.width / Math.max(rect.height, 1);
-    const mvp = camera.buildMatrix(aspect, centered2d);
+    const mvp = camera.buildMatrix(aspect, centered2d, ringOrigin2d);
 
     if (takensMode) {
-      const takensPts = wasm.getTakensPoints();
-      if (clearNext || resetRingNext || (!paused && takensPts.length !== lastTakensLen)) {
+      const takensRev = wasm.getTakensRevision();
+      if (clearNext || resetRingNext || (!paused && takensRev !== lastTakensRev)) {
+        const takensPts = wasm.getTakensPoints();
         gpuRenderer.render(takensPts, {
           mvp,
           paletteId: kind,
@@ -768,7 +827,7 @@ async function boot(): Promise<void> {
           depthCue: true,
           bloomStrength: 0.42,
         });
-        lastTakensLen = takensPts.length;
+        lastTakensRev = takensRev;
         clearNext = false;
         resetRingNext = false;
       }
@@ -848,6 +907,7 @@ async function boot(): Promise<void> {
       pulsePhase,
       showOrbitHint: activeLevelId === "shape" && !hasDraggedOnce && !choreo.active,
       showCantorReticle: kind === 2 && !takensMode && (activeLevelId === "slice" || activeLevelId === "lab"),
+      ringOrigin2d,
     });
 
     // 6. Render Visible Secondary Panels
@@ -866,7 +926,8 @@ async function boot(): Promise<void> {
       bifurcDirty = false;
     }
 
-    if (!poincareBox.classList.contains("hidden") && poincareDirty && (frameCounter % 2 === 0 || paused)) {
+    // Redraw Poincare immediately on next frame whenever user pans/zooms or sparks fire
+    if (!poincareBox.classList.contains("hidden") && poincareDirty) {
       poincarePanel.render(kind, wasm.getPoincarePoints(), wasm.getPoincareBounds(), heroSpark);
       poincareDirty = false;
     }
@@ -920,7 +981,7 @@ async function boot(): Promise<void> {
         takensMode,
         takensTau: tau,
         zoom2d: camera.zoom2d,
-        pitch: camera.pitch,
+        pitch: camera.elevationRad(),
         visiblePoints: visiblePts,
         telemetry: tel,
         sparkCount,

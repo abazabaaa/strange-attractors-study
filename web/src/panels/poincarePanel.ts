@@ -1,6 +1,11 @@
-// High-DPI zoomable 2D Poincare Cross-Section / Return Map panel with
-// synchronized 3D->2D piercing sparks, pointer-anchored zoom, and non-clipping header.
+// High-DPI zoomable 2D Poincare Cross-Section / Return Map panel with:
+// - Locked world-space view center & span during manual inspection (incoming crossings
+//   NEVER jump coordinates out from under the user's hand!)
+// - Shared SurfaceGestureController (pointer ID ownership, cancel/blur/buttons===0 safety,
+//   multi-touch pinch/pan, normalized wheel deltas)
+// - Synchronized 3D->2D golden piercing sparks & explicit Fit recovery.
 
+import { SurfaceGestureController } from "../gestureController";
 import { ATTRACTORS } from "../studyConfig";
 import { AttractorKind, HeroSpark } from "../wasmBridge";
 
@@ -15,14 +20,17 @@ export class PoincarePanel {
   private cssW = 1;
   private cssH = 1;
   private dpr = 1;
-  private zoom = 1.0;
-  private panU = 0;
-  private panV = 0;
-  private dragging = false;
+
+  // Stable world-space viewport (locked once initialized so incoming points never shift the view!)
+  private viewCenterU = 0;
+  private viewCenterV = 0;
+  private viewSpanU = 2;
+  private viewSpanV = 2;
+  private baseSpanU = 2;
+  private viewInitialized = false;
+  private userManipulated = false;
+
   private hovering = false;
-  private lastX = 0;
-  private lastY = 0;
-  private lastBounds: [number, number, number, number] = [-1, 1, -1, 1];
   private lastSparkSeq = 0;
   private sparkAge = 1;
   private onViewChange?: () => void;
@@ -36,10 +44,53 @@ export class PoincarePanel {
     this.bindEvents();
   }
 
+  /** Reset view and allow the next render to fit cleanly to nominal + current data bounds. */
   resetView(): void {
-    this.zoom = 1.0;
-    this.panU = 0;
-    this.panV = 0;
+    this.viewInitialized = false;
+    this.userManipulated = false;
+    this.onViewChange?.();
+  }
+
+  /** Explicitly refit the view to current data + nominal bounds (Fit button / double-click). */
+  fitView(): void {
+    this.resetView();
+  }
+
+  private getZoomFactor(): number {
+    return Math.max(0.5, this.baseSpanU / Math.max(this.viewSpanU, 1e-9));
+  }
+
+  private zoomAnchored(factor: number, clientX: number, clientY: number): void {
+    if (!this.viewInitialized) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
+    const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
+    const fx = Math.max(0, Math.min(1, (clientX - rect.left - PAD_L) / plotW)) - 0.5;
+    const fy = 0.5 - Math.max(0, Math.min(1, (clientY - rect.top - PAD_T) / plotH));
+
+    const uCursor = this.viewCenterU + fx * this.viewSpanU;
+    const vCursor = this.viewCenterV + fy * this.viewSpanV;
+
+    const minSpanU = this.baseSpanU / 200;
+    const maxSpanU = this.baseSpanU * 2.5;
+    const nextSpanU = Math.max(minSpanU, Math.min(maxSpanU, this.viewSpanU * factor));
+    const appliedFactor = nextSpanU / Math.max(this.viewSpanU, 1e-9);
+    this.viewSpanU = nextSpanU;
+    this.viewSpanV = this.viewSpanV * appliedFactor;
+
+    this.viewCenterU = uCursor - fx * this.viewSpanU;
+    this.viewCenterV = vCursor - fy * this.viewSpanV;
+    this.userManipulated = true;
+    this.onViewChange?.();
+  }
+
+  private panByPixels(dx: number, dy: number): void {
+    if (!this.viewInitialized || (dx === 0 && dy === 0)) return;
+    const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
+    const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
+    this.viewCenterU -= (dx / plotW) * this.viewSpanU;
+    this.viewCenterV += (dy / plotH) * this.viewSpanV;
+    this.userManipulated = true;
     this.onViewChange?.();
   }
 
@@ -52,53 +103,26 @@ export class PoincarePanel {
       this.hovering = false;
       this.onViewChange?.();
     });
-    this.canvas.addEventListener("pointerdown", (e) => {
-      this.dragging = true;
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-      this.canvas.setPointerCapture(e.pointerId);
-    });
-    this.canvas.addEventListener("pointermove", (e) => {
-      if (!this.dragging) return;
-      const dx = e.clientX - this.lastX;
-      const dy = e.clientY - this.lastY;
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-      const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
-      const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
-      const spanU = (this.lastBounds[1] - this.lastBounds[0]) / this.zoom;
-      const spanV = (this.lastBounds[3] - this.lastBounds[2]) / this.zoom;
-      this.panU -= (dx / plotW) * spanU;
-      this.panV += (dy / plotH) * spanV;
-      this.onViewChange?.();
-    });
-    this.canvas.addEventListener("pointerup", () => {
-      this.dragging = false;
-    });
-    this.canvas.addEventListener(
-      "wheel",
-      (e) => {
-        e.preventDefault();
-        const rect = this.canvas.getBoundingClientRect();
-        const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
-        const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
-        const fx = Math.max(0, Math.min(1, (e.clientX - rect.left - PAD_L) / plotW)) - 0.5;
-        const fy = 0.5 - Math.max(0, Math.min(1, (e.clientY - rect.top - PAD_T) / plotH));
 
-        const baseU = this.lastBounds[1] - this.lastBounds[0];
-        const baseV = this.lastBounds[3] - this.lastBounds[2];
-        const uCursor = this.panU + (fx * baseU) / this.zoom;
-        const vCursor = this.panV + (fy * baseV) / this.zoom;
-
-        const factor = Math.exp(-e.deltaY * 0.0018);
-        this.zoom = Math.max(0.5, Math.min(200, this.zoom * factor));
-        this.panU = uCursor - (fx * baseU) / this.zoom;
-        this.panV = vCursor - (fy * baseV) / this.zoom;
-        this.onViewChange?.();
+    new SurfaceGestureController(this.canvas, {
+      onStart: () => {
+        if (this.viewInitialized) this.userManipulated = true;
       },
-      { passive: false }
-    );
-    this.canvas.addEventListener("dblclick", () => this.resetView());
+      onDrag: ({ dx, dy }) => this.panByPixels(dx, dy),
+      onPinchPan: (cdx, cdy, scale, cx, cy) => {
+        this.panByPixels(cdx, cdy);
+        this.zoomAnchored(scale, cx, cy);
+      },
+      onWheel: ({ deltaX, deltaY, isPinch, clientX, clientY }) => {
+        if (!isPinch && Math.abs(deltaX) > Math.abs(deltaY) * 1.25) {
+          this.panByPixels(-deltaX, -deltaY);
+          return;
+        }
+        const gain = isPinch ? 0.008 : 0.0018;
+        this.zoomAnchored(Math.exp(deltaY * gain), clientX, clientY);
+      },
+      onDoubleClick: () => this.resetView(),
+    });
   }
 
   resize(cssW: number, cssH: number): void {
@@ -119,29 +143,42 @@ export class PoincarePanel {
     bounds: [number, number, number, number],
     heroSpark?: HeroSpark
   ): void {
-    let effUMin = bounds[0];
-    let effUMax = bounds[1];
-    let effVMin = bounds[2];
-    let effVMax = bounds[3];
     const count = Math.floor(points.length / 3);
-    for (let i = 0; i < count; i++) {
-      const u = points[i * 3];
-      const v = points[i * 3 + 1];
-      if (u < effUMin) effUMin = u;
-      if (u > effUMax) effUMax = u;
-      if (v < effVMin) effVMin = v;
-      if (v > effVMax) effVMax = v;
+
+    // Only auto-fit bounds when the view has NOT been manually manipulated by the user!
+    if (!this.viewInitialized || (!this.userManipulated && count > 0)) {
+      let effUMin = bounds[0];
+      let effUMax = bounds[1];
+      let effVMin = bounds[2];
+      let effVMax = bounds[3];
+      for (let i = 0; i < count; i++) {
+        const u = points[i * 3];
+        const v = points[i * 3 + 1];
+        if (u < effUMin) effUMin = u;
+        if (u > effUMax) effUMax = u;
+        if (v < effVMin) effVMin = v;
+        if (v > effVMax) effVMax = v;
+      }
+      if (
+        effUMin < bounds[0] ||
+        effUMax > bounds[1] ||
+        effVMin < bounds[2] ||
+        effVMax > bounds[3]
+      ) {
+        const padU = (effUMax - effUMin) * 0.08 + 0.05;
+        const padV = (effVMax - effVMin) * 0.08 + 0.05;
+        effUMin -= padU;
+        effUMax += padU;
+        effVMin -= padV;
+        effVMax += padV;
+      }
+      this.viewCenterU = (effUMin + effUMax) * 0.5;
+      this.viewCenterV = (effVMin + effVMax) * 0.5;
+      this.viewSpanU = Math.max(effUMax - effUMin, 1e-6);
+      this.viewSpanV = Math.max(effVMax - effVMin, 1e-6);
+      this.baseSpanU = this.viewSpanU;
+      this.viewInitialized = true;
     }
-    if (effUMin < bounds[0] || effUMax > bounds[1] || effVMin < bounds[2] || effVMax > bounds[3]) {
-      const padU = (effUMax - effUMin) * 0.08 + 0.05;
-      const padV = (effVMax - effVMin) * 0.08 + 0.05;
-      effUMin -= padU;
-      effUMax += padU;
-      effVMin -= padV;
-      effVMax += padV;
-    }
-    const effBounds: [number, number, number, number] = [effUMin, effUMax, effVMin, effVMax];
-    this.lastBounds = effBounds;
 
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -153,21 +190,14 @@ export class PoincarePanel {
     const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
     const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
 
-    const midU = (effBounds[0] + effBounds[1]) * 0.5 + this.panU;
-    const midV = (effBounds[2] + effBounds[3]) * 0.5 + this.panV;
-    const halfU = ((effBounds[1] - effBounds[0]) * 0.5) / this.zoom;
-    const halfV = ((effBounds[3] - effBounds[2]) * 0.5) / this.zoom;
-    const uMin = midU - halfU;
-    const uMax = midU + halfU;
-    const vMin = midV - halfV;
-    const vMax = midV + halfV;
+    const uMin = this.viewCenterU - this.viewSpanU * 0.5;
+    const vMin = this.viewCenterV - this.viewSpanV * 0.5;
+    const uSpan = Math.max(this.viewSpanU, 1e-9);
+    const vSpan = Math.max(this.viewSpanV, 1e-9);
 
     ctx.strokeStyle = this.hovering ? "rgba(56, 232, 255, 0.35)" : "rgba(148, 163, 184, 0.16)";
     ctx.lineWidth = 1;
     ctx.strokeRect(PAD_L, PAD_T, plotW, plotH);
-
-    const uSpan = Math.max(uMax - uMin, 1e-9);
-    const vSpan = Math.max(vMax - vMin, 1e-9);
 
     ctx.save();
     ctx.beginPath();
@@ -186,7 +216,6 @@ export class PoincarePanel {
       ctx.fillRect(sx - 0.9, sy - 0.9, 1.9, 1.9);
     }
 
-    // Synchronized golden ripple spark matching the 3D Poincare plane piercing!
     if (heroSpark && heroSpark.seq > 0) {
       if (heroSpark.seq !== this.lastSparkSeq) {
         this.lastSparkSeq = heroSpark.seq;
@@ -210,19 +239,19 @@ export class PoincarePanel {
     }
     ctx.restore();
 
-    // Compact non-clipping header
     const meta = ATTRACTORS[kind];
     const ptsLabel = count >= 1000 ? `${(count / 1000).toFixed(1)}k` : `${count}`;
     ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "#cbd5e1";
     ctx.fillText(`Poincaré Σ · ${ptsLabel} pts`, PAD_L, 14);
 
-    // Right-aligned zoom / scroll affordance badge
-    const rightBadge = this.zoom > 1.05 ? `${this.zoom.toFixed(1)}×` : this.hovering ? "⊕ Scroll" : "";
+    const zoomVal = this.getZoomFactor();
+    const rightBadge =
+      zoomVal > 1.08 ? `${zoomVal.toFixed(1)}×` : this.hovering ? "Drag · Scroll" : "";
     if (rightBadge) {
       const rw = ctx.measureText(rightBadge).width;
       ctx.fillStyle = "#38e8ff";
-      ctx.fillText(rightBadge, PAD_L + plotW - rw, 14);
+      ctx.fillText(rightBadge, PAD_L + plotW - rw - 40, 14);
     }
 
     ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
