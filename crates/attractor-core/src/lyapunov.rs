@@ -7,6 +7,7 @@ use crate::systems::AttractorConfig;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LyapunovSpectrum {
     /// Exponents sorted descending (for 2D Hénon, exponents[2] is 0.0).
+    /// Exact tangent-space collapse (e.g. superstable cycle) yields f64::NEG_INFINITY.
     pub exponents: [f64; 3],
     pub dim: usize,
     pub kaplan_yorke_dim: f64,
@@ -44,7 +45,7 @@ pub fn gram_schmidt(q: &mut [[f64; 3]; 3], dim: usize) -> [f64; 3] {
             q[i][1] *= inv;
             q[i][2] *= inv;
         } else {
-            // Re-seed orthogonal basis vector if collapsed
+            // Re-seed orthogonal basis vector; caller records exact collapse (log(0) = -inf)
             q[i] = [0.0; 3];
             q[i][i] = 1.0;
         }
@@ -53,13 +54,19 @@ pub fn gram_schmidt(q: &mut [[f64; 3]; 3], dim: usize) -> [f64; 3] {
 }
 
 /// Compute Kaplan–Yorke (Lyapunov) fractal dimension from descending exponents.
+/// Exact zero exponents participate in the nonnegative partial sum so a limit
+/// cycle `[0, -1, -2]` yields `1.0`.
 pub fn kaplan_yorke_dimension(exponents: &[f64]) -> f64 {
-    if exponents.is_empty() || exponents[0] <= 0.0 {
+    if exponents.is_empty() || exponents[0].is_nan() || exponents[0] < 0.0 {
         return 0.0;
     }
     let mut partial = 0.0;
     let mut j = 0usize;
     for (idx, &lam) in exponents.iter().enumerate() {
+        if !lam.is_finite() {
+            // -inf terminates partial sum immediately
+            break;
+        }
         if partial + lam >= 0.0 {
             partial += lam;
             j = idx + 1;
@@ -72,13 +79,38 @@ pub fn kaplan_yorke_dimension(exponents: &[f64]) -> f64 {
     } else if j >= exponents.len() {
         exponents.len() as f64
     } else {
-        let denom = exponents[j].abs();
-        if denom > 1e-15 {
-            (j as f64) + partial / denom
-        } else {
+        let next = exponents[j];
+        if !next.is_finite() {
+            // partial / | -inf | = 0
             j as f64
+        } else {
+            let denom = next.abs();
+            if denom > 1e-15 {
+                (j as f64) + partial / denom
+            } else {
+                j as f64
+            }
         }
     }
+}
+
+/// Flow-aware Kaplan–Yorke dimension: on a continuous limit cycle, finite-time
+/// drift can place the neutral flow exponent at `-5e-5`. If `is_continuous` and
+/// the leading exponent is within `neutral_tol` of 0 while the second exponent
+/// is clearly contracting, treat the neutral flow direction as exact 0.0.
+fn kaplan_yorke_dimension_live(exponents: &[f64], is_continuous: bool, total_time: f64) -> f64 {
+    if is_continuous && exponents.len() >= 2 && total_time >= 20.0 {
+        let neutral_tol = 2e-3;
+        if exponents[0] < 0.0 && exponents[0].abs() <= neutral_tol && exponents[1] < -1e-2 {
+            let mut adjusted = [0.0; 3];
+            for (i, &v) in exponents.iter().enumerate() {
+                adjusted[i] = v;
+            }
+            adjusted[0] = 0.0;
+            return kaplan_yorke_dimension(&adjusted[..exponents.len()]);
+        }
+    }
+    kaplan_yorke_dimension(exponents)
 }
 
 /// Incremental Benettin QR Lyapunov spectrum estimator that can run online
@@ -90,6 +122,7 @@ pub struct LyapunovEstimator {
     pub state: [f64; 3],
     pub q: [[f64; 3]; 3],
     pub log_sums: [f64; 3],
+    pub collapsed: [bool; 3],
     pub total_time: f64,
     pub step_count: u64,
     pub qr_interval: u64,
@@ -116,6 +149,7 @@ impl LyapunovEstimator {
             state: s,
             q: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             log_sums: [0.0; 3],
+            collapsed: [false; 3],
             total_time: 0.0,
             step_count: 0,
             qr_interval,
@@ -141,7 +175,14 @@ impl LyapunovEstimator {
             if self.step_count % self.qr_interval == 0 {
                 let norms = gram_schmidt(&mut self.q, dim);
                 for i in 0..dim {
-                    if norms[i] > 1e-300 && norms[i].is_finite() {
+                    if !norms[i].is_finite() {
+                        self.escaped = true;
+                        return;
+                    }
+                    if norms[i] <= 1e-300 {
+                        // Exact rank collapse (e.g. superstable cycle -> multiplier 0 -> log(0) = -inf)
+                        self.collapsed[i] = true;
+                    } else {
                         self.log_sums[i] += norms[i].ln();
                     }
                 }
@@ -153,11 +194,38 @@ impl LyapunovEstimator {
         let dim = self.cfg.kind.phase_dim();
         let mut exponents = [0.0; 3];
         if !self.escaped && self.total_time > 0.0 {
+            let mut sums = self.log_sums;
+            let mut col = self.collapsed;
+            // Include any pending unfinished QR interval by factoring a temporary copy of Q
+            if self.step_count % self.qr_interval != 0 {
+                let mut q_tmp = self.q;
+                let norms = gram_schmidt(&mut q_tmp, dim);
+                for i in 0..dim {
+                    if !norms[i].is_finite() {
+                        return LyapunovSpectrum {
+                            exponents: [0.0; 3],
+                            dim,
+                            kaplan_yorke_dim: 0.0,
+                            total_time: self.total_time,
+                            escaped: true,
+                        };
+                    }
+                    if norms[i] <= 1e-300 {
+                        col[i] = true;
+                    } else {
+                        sums[i] += norms[i].ln();
+                    }
+                }
+            }
             let inv_t = 1.0 / self.total_time;
             for i in 0..dim {
-                exponents[i] = self.log_sums[i] * inv_t;
+                exponents[i] = if col[i] {
+                    f64::NEG_INFINITY
+                } else {
+                    sums[i] * inv_t
+                };
             }
-            // Sort the active exponents descending for Kaplan-Yorke
+            // Sort active exponents descending for Kaplan-Yorke
             if dim == 2 && exponents[1] > exponents[0] {
                 exponents.swap(0, 1);
             } else if dim == 3 {
@@ -167,7 +235,7 @@ impl LyapunovEstimator {
         let d_ky = if self.escaped {
             0.0
         } else {
-            kaplan_yorke_dimension(&exponents[..dim])
+            kaplan_yorke_dimension_live(&exponents[..dim], !self.cfg.kind.is_discrete(), self.total_time)
         };
         LyapunovSpectrum {
             exponents,
@@ -196,7 +264,7 @@ pub struct TwinTracker {
     pub state_a: [f64; 3],
     pub state_b: [f64; 3],
     pub elapsed_t: f64,
-    pub trail_a: Vec<f32>, // packed [x, y, z, age_or_metric]
+    pub trail_a: Vec<f32>,            // packed [x, y, z, age_or_metric]
     pub trail_b: Vec<f32>,
     pub divergence_history: Vec<f32>, // packed [t, log10_dist]
     pub max_trail: usize,
@@ -246,7 +314,7 @@ impl TwinTracker {
         self.trail_a.clear();
         self.trail_b.clear();
         self.divergence_history.clear();
-        self.push_sample();
+        self.push_sample_raw();
     }
 
     #[inline]
@@ -257,22 +325,30 @@ impl TwinTracker {
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
 
-    fn push_sample(&mut self) {
+    #[inline]
+    fn push_sample_raw(&mut self) {
         let na = self.cfg.normalize(self.state_a);
         let nb = self.cfg.normalize(self.state_b);
-        if self.trail_a.len() >= self.max_trail * 4 {
-            self.trail_a.drain(0..4);
-            self.trail_b.drain(0..4);
-        }
         self.trail_a.extend_from_slice(&[na[0], na[1], na[2], 0.0]);
         self.trail_b.extend_from_slice(&[nb[0], nb[1], nb[2], 1.0]);
 
         let dist = self.separation().max(1e-16);
-        if self.divergence_history.len() >= self.max_history * 2 {
-            self.divergence_history.drain(0..2);
-        }
         self.divergence_history
             .extend_from_slice(&[self.elapsed_t as f32, dist.log10() as f32]);
+    }
+
+    fn compact(&mut self) {
+        let max_trail_f = self.max_trail * 4;
+        if self.trail_a.len() > max_trail_f {
+            let excess = self.trail_a.len() - max_trail_f;
+            self.trail_a.drain(0..excess);
+            self.trail_b.drain(0..excess);
+        }
+        let max_hist_f = self.max_history * 2;
+        if self.divergence_history.len() > max_hist_f {
+            let excess = self.divergence_history.len() - max_hist_f;
+            self.divergence_history.drain(0..excess);
+        }
     }
 
     pub fn step(&mut self, substeps: usize) {
@@ -284,10 +360,11 @@ impl TwinTracker {
             self.state_b = step_state(&self.cfg, self.state_b, self.dt);
             if is_escaped(&self.cfg, self.state_a) || is_escaped(&self.cfg, self.state_b) {
                 self.escaped = true;
-                return;
+                break;
             }
             self.elapsed_t += self.dt;
-            self.push_sample();
+            self.push_sample_raw();
         }
+        self.compact();
     }
 }

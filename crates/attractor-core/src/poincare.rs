@@ -1,9 +1,9 @@
 //! Oriented Poincaré cross-section detector with linear crossing interpolation.
 //!
-//! - Lorenz: upward crossings of the horizontal plane z = rho - 1 (the plane
-//!   containing both unstable fixed points C+ and C-), returning (x, y).
+//! - Lorenz: upward crossings of the exact horizontal plane z = rho - 1
+//!   (containing both nonzero equilibria C+ and C- for rho > 1), returning (x, y).
 //! - Rössler: crossings of the half-plane x = 0 with dx/dt > 0 and y < 0,
-//!   returning (y, z) where period-1/2/4/chaos cleanly appear.
+//!   returning (-y, z) where period-1/2/4/chaos cleanly appear.
 //! - Hénon: discrete 2D map itself IS a Poincaré-like return section (x_n, y_n).
 
 use crate::systems::{AttractorConfig, AttractorKind};
@@ -24,7 +24,10 @@ pub fn detect_crossing(
 ) -> Option<PoincareCrossing> {
     match cfg.kind {
         AttractorKind::Lorenz => {
-            let z0 = (cfg.p2 - 1.0).max(1.0);
+            if cfg.p2 <= 1.0 {
+                return None;
+            }
+            let z0 = cfg.p2 - 1.0;
             if prev[2] < z0 && next[2] >= z0 {
                 let dz = next[2] - prev[2];
                 if dz.abs() < 1e-15 {

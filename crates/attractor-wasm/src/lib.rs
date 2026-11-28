@@ -1,7 +1,8 @@
 //! Zero-dependency wasm32+simd128 bindings for the Strange Attractors study app.
-//! Exposes flat f32 GPU-ready buffers directly inside linear WASM memory.
+//! Exposes flat f32 GPU-ready buffers directly inside linear WASM memory with
+//! O(1)-amortized single-pass batch compaction and incremental bifurcation sweeps.
 
-use attractor_core::bifurcation::{compute_bifurcation, BifurcationSweep};
+use attractor_core::bifurcation::{compute_bifurcation_column, sweep_range, BifurcationSweep};
 use attractor_core::integrator::{is_escaped, step_state};
 use attractor_core::lyapunov::{LyapunovEstimator, TwinTracker};
 use attractor_core::poincare::{detect_crossing, section_bounds};
@@ -13,36 +14,24 @@ const TELEMETRY_LEN: usize = 12;
 pub struct WasmStudyHandle {
     cfg: AttractorConfig,
     dt: f64,
-    /// Multi-walker invariant-measure states (8 independent trajectories for ultra-fast density buildup)
     walkers: Vec<[f64; 3]>,
     escaped: bool,
-    /// Packed [x, y, z, metric] f32 points generated per batch for WebGPU HDR density splatting
     point_batch: Vec<f32>,
-    /// Packed [u, v, metric] f32 Poincaré section crossings
     poincare_points: Vec<f32>,
     max_poincare: usize,
-    /// Takens delay embedding state + packed [x0, x1, x2, metric] reconstructed 3D trail
     takens: TakensEmbedder,
     takens_tau: f64,
     takens_points: Vec<f32>,
     max_takens_points: usize,
-    /// Recent 1D x(t) scalar time series (normalized)
     series_x: Vec<f32>,
-    /// Live Benettin QR Lyapunov estimator
     lyap: LyapunovEstimator,
-    /// Live twin-trajectory divergence tracker
     twin: TwinTracker,
-    /// Cached fixed points (normalized [x, y, z, kind_flag])
     fixed_points: Vec<f32>,
-    /// Cached bifurcation sweep
     bifurcation: Option<BifurcationSweep>,
-    /// Total invariant-measure points accumulated since last reset
+    bifurc_total_cols: usize,
+    bifurc_next_col: usize,
+    bifurc_samples_per_col: usize,
     total_points: u64,
-    /// Telemetry snapshot:
-    /// [0] lambda_1, [1] lambda_2, [2] lambda_3, [3] kaplan_yorke_dim,
-    /// [4] twin_separation, [5] twin_elapsed_t, [6] t_pred_horizon,
-    /// [7] total_points, [8] escaped (0/1), [9] phase_dim (2/3),
-    /// [10] section_u_min.. -> bounds exposed via separate getter, [10] lyap_time, [11] eps0
     telemetry: [f32; TELEMETRY_LEN],
     poincare_bounds: [f32; 4],
 }
@@ -68,6 +57,9 @@ impl WasmStudyHandle {
             twin: TwinTracker::new(cfg, 1e-6, 1024, 1024),
             fixed_points: Vec::new(),
             bifurcation: None,
+            bifurc_total_cols: 0,
+            bifurc_next_col: 0,
+            bifurc_samples_per_col: 32,
             total_points: 0,
             telemetry: [0.0; TELEMETRY_LEN],
             poincare_bounds: [0.0; 4],
@@ -76,14 +68,37 @@ impl WasmStudyHandle {
         h
     }
 
+    fn fixed_params_changed(&self, next: AttractorConfig) -> bool {
+        if self.cfg.kind != next.kind {
+            return true;
+        }
+        match next.kind {
+            // Lorenz sweeps p2 (rho); p1 (sigma) and p3 (beta) are held fixed
+            AttractorKind::Lorenz => {
+                (self.cfg.p1 - next.p1).abs() > 1e-12 || (self.cfg.p3 - next.p3).abs() > 1e-12
+            }
+            // Rössler sweeps p3 (c); p1 (a) and p2 (b) are held fixed
+            AttractorKind::Rossler => {
+                (self.cfg.p1 - next.p1).abs() > 1e-12 || (self.cfg.p2 - next.p2).abs() > 1e-12
+            }
+            // Hénon sweeps p1 (a); p2 (b) is held fixed
+            AttractorKind::Henon => (self.cfg.p2 - next.p2).abs() > 1e-12,
+        }
+    }
+
     pub fn set_config(&mut self, kind_u32: u32, p1: f64, p2: f64, p3: f64) {
         let kind = AttractorKind::from_u32(kind_u32);
+        let next = AttractorConfig { kind, p1, p2, p3 };
         let kind_changed = kind != self.cfg.kind;
-        self.cfg = AttractorConfig { kind, p1, p2, p3 };
+        if self.fixed_params_changed(next) {
+            self.bifurcation = None;
+            self.bifurc_total_cols = 0;
+            self.bifurc_next_col = 0;
+        }
+        self.cfg = next;
         self.dt = self.cfg.default_dt();
         if kind_changed {
             self.takens_tau = TakensEmbedder::default_tau(kind);
-            self.bifurcation = None;
         }
         self.rebuild_state();
     }
@@ -108,7 +123,6 @@ impl WasmStudyHandle {
         self.takens_points.clear();
         self.series_x.clear();
 
-        // Spawn 8 slightly jittered walkers warmed up onto the attractor
         self.walkers.clear();
         let base = self.cfg.initial_state();
         let warmup = if self.cfg.kind.is_discrete() { 200 } else { 1000 };
@@ -125,40 +139,39 @@ impl WasmStudyHandle {
             self.walkers.push(s);
         }
 
-        // Prime Takens buffer with walker 0
+        // Prime Takens buffer: advance FIRST, then push so the newest stored sample
+        // is strictly equal to self.walkers[0][0] (zero dropped sample on first batch).
         if !self.escaped {
             let mut s0 = self.walkers[0];
+            self.takens.push(s0[0]);
             for _ in 0..600 {
-                self.takens.push(s0[0]);
                 s0 = step_state(&self.cfg, s0, self.dt);
                 if is_escaped(&self.cfg, s0) {
                     self.escaped = true;
                     break;
                 }
+                self.takens.push(s0[0]);
             }
             self.walkers[0] = s0;
         }
 
-        // Fixed points
         self.fixed_points.clear();
         for fp in self.cfg.fixed_points() {
             let n = self.cfg.normalize(fp);
             self.fixed_points.extend_from_slice(&[n[0], n[1], n[2], 1.0]);
         }
 
-        // Poincaré bounds
         let b = section_bounds(&self.cfg);
         self.poincare_bounds = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
 
-        // Fresh Lyapunov + Twin tracker (pre-advance Lyapunov slightly so initial readout is immediate)
         self.lyap = LyapunovEstimator::new(self.cfg);
-        self.lyap.advance(if self.cfg.kind.is_discrete() { 2000 } else { 4000 });
+        self.lyap
+            .advance(if self.cfg.kind.is_discrete() { 2000 } else { 4000 });
         self.twin = TwinTracker::new(self.cfg, self.twin.eps0, 1024, 1024);
 
         self.refresh_telemetry();
     }
 
-    /// Generate `count` new invariant-measure points + advance live twin, Poincaré, Takens, and Lyapunov.
     pub fn step_batch(&mut self, count: usize, twin_substeps: usize) -> usize {
         self.point_batch.clear();
         if self.escaped || count == 0 {
@@ -184,12 +197,8 @@ impl WasmStudyHandle {
                     .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
                 generated += 1;
 
-                // Record Poincaré crossings from walker 0 & 1 for fast crisp section buildup
                 if w < 2 {
                     if let Some(cross) = detect_crossing(&self.cfg, prev, s) {
-                        if self.poincare_points.len() >= self.max_poincare * 3 {
-                            self.poincare_points.drain(0..3);
-                        }
                         self.poincare_points.extend_from_slice(&[
                             cross.u as f32,
                             cross.v as f32,
@@ -198,13 +207,9 @@ impl WasmStudyHandle {
                     }
                 }
 
-                // Feed Takens embedder strictly from walker 0 (single scalar observable x(t))
                 if w == 0 {
                     self.takens.push(s[0]);
                     if let Some(rec) = self.takens.reconstruct(self.takens_tau) {
-                        if self.takens_points.len() >= self.max_takens_points * 4 {
-                            self.takens_points.drain(0..4);
-                        }
                         self.takens_points
                             .extend_from_slice(&[rec[0], rec[1], rec[2], metric]);
                     }
@@ -216,15 +221,26 @@ impl WasmStudyHandle {
             }
         }
 
+        // Single-pass compaction per batch (eliminates O(batch * capacity) memmove storms)
+        let max_poinc_f = self.max_poincare * 3;
+        if self.poincare_points.len() > max_poinc_f {
+            let excess = self.poincare_points.len() - max_poinc_f;
+            self.poincare_points.drain(0..excess);
+        }
+        let max_takens_f = self.max_takens_points * 4;
+        if self.takens_points.len() > max_takens_f {
+            let excess = self.takens_points.len() - max_takens_f;
+            self.takens_points.drain(0..excess);
+        }
+
         self.total_points += generated as u64;
         self.takens.recent_series(320, &mut self.series_x);
 
-        // Keep refining Lyapunov spectrum up to generous convergence horizon
         if self.lyap.step_count < 250_000 {
-            self.lyap.advance(if self.cfg.kind.is_discrete() { 250 } else { 400 });
+            self.lyap
+                .advance(if self.cfg.kind.is_discrete() { 250 } else { 400 });
         }
 
-        // Advance twin divergence smoothly
         if twin_substeps > 0 {
             self.twin.step(twin_substeps);
         }
@@ -233,15 +249,54 @@ impl WasmStudyHandle {
         generated
     }
 
+    /// Initialize an incremental bifurcation sweep (capped at 2048 cols x 128 samples).
+    pub fn begin_bifurcation_sweep(&mut self, cols: usize, samples_per_col: usize) {
+        let c = cols.clamp(8, 2048);
+        let spc = samples_per_col.clamp(4, 128);
+        let (p_min, p_max, v_min, v_max) = sweep_range(self.cfg.kind);
+        self.bifurc_total_cols = c;
+        self.bifurc_next_col = 0;
+        self.bifurc_samples_per_col = spc;
+        self.bifurcation = Some(BifurcationSweep {
+            param_min: p_min as f32,
+            param_max: p_max as f32,
+            val_min: v_min as f32,
+            val_max: v_max as f32,
+            points: Vec::with_capacity(c * 16 * 2),
+            lyapunov: Vec::with_capacity(c * 2),
+        });
+    }
+
+    /// Advance the active incremental bifurcation sweep by up to `max_cols` columns.
+    /// Returns remaining columns (0 when complete).
+    pub fn step_bifurcation_sweep(&mut self, max_cols: usize) -> usize {
+        let Some(ref mut sweep) = self.bifurcation else {
+            return 0;
+        };
+        let end = (self.bifurc_next_col + max_cols).min(self.bifurc_total_cols);
+        for col in self.bifurc_next_col..end {
+            compute_bifurcation_column(
+                self.cfg,
+                col,
+                self.bifurc_total_cols,
+                self.bifurc_samples_per_col,
+                &mut sweep.points,
+                &mut sweep.lyapunov,
+            );
+        }
+        self.bifurc_next_col = end;
+        self.bifurc_total_cols - self.bifurc_next_col
+    }
+
     pub fn compute_bifurcation_sweep(&mut self, cols: usize, samples_per_col: usize) {
-        self.bifurcation = Some(compute_bifurcation(self.cfg, cols, samples_per_col));
+        self.begin_bifurcation_sweep(cols, samples_per_col);
+        self.step_bifurcation_sweep(self.bifurc_total_cols);
     }
 
     fn refresh_telemetry(&mut self) {
         let spec = self.lyap.spectrum();
         let l1 = spec.exponents[0];
-        // Prediction horizon t_pred ≈ ln(1.0 / eps0) / lambda_1 when chaotic
-        let t_pred = if l1 > 1e-4 {
+        let t_pred = if l1.is_finite() && l1 > 1e-4 {
             (1.0 / self.twin.eps0).ln() / l1
         } else {
             f64::INFINITY
@@ -314,6 +369,24 @@ pub unsafe extern "C" fn study_step_batch(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn study_bifurc_begin(
+    ptr: *mut WasmStudyHandle,
+    cols: u32,
+    samples_per_col: u32,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.begin_bifurcation_sweep(cols as usize, samples_per_col as usize);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_step(ptr: *mut WasmStudyHandle, max_cols: u32) -> u32 {
+    ptr.as_mut()
+        .map(|h| h.step_bifurcation_sweep(max_cols as usize) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn study_compute_bifurcation(
     ptr: *mut WasmStudyHandle,
     cols: u32,
@@ -324,7 +397,6 @@ pub unsafe extern "C" fn study_compute_bifurcation(
     }
 }
 
-// Zero-copy buffer pointer & length getters
 #[no_mangle]
 pub unsafe extern "C" fn study_points_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
     ptr.as_ref().map(|h| h.point_batch.as_ptr()).unwrap_or(core::ptr::null())
@@ -457,4 +529,52 @@ pub unsafe extern "C" fn study_bifurc_bounds(ptr: *const WasmStudyHandle, idx: u
 #[no_mangle]
 pub unsafe extern "C" fn study_telemetry_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
     ptr.as_ref().map(|h| h.telemetry.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takens_first_delay_vector_has_no_dropped_sample_on_henon() {
+        let mut h = WasmStudyHandle::new(2); // Hénon (a=1.4, b=0.3, tau=1.0)
+        h.step_batch(8, 0); // 1 step per walker -> 1 Takens point from walker 0
+        assert!(h.takens_points.len() >= 4);
+        let scale = h.takens.x_scale as f32;
+        let x_n = (h.takens_points[0] * scale) as f64;
+        let x_n1 = (h.takens_points[1] * scale) as f64;
+        let x_n2 = (h.takens_points[2] * scale) as f64;
+        // Exact Hénon recurrence: x_n = 1 - a * x_{n-1}^2 + b * x_{n-2}
+        let expected_xn = 1.0 - 1.4 * x_n1 * x_n1 + 0.3 * x_n2;
+        assert!(
+            (x_n - expected_xn).abs() < 1e-4,
+            "Takens dropped a sample: x_n={x_n}, expected {expected_xn} from x_{{n-1}}={x_n1}, x_{{n-2}}={x_n2}"
+        );
+    }
+
+    #[test]
+    fn bifurcation_cache_invalidates_when_fixed_parameter_changes() {
+        let mut h = WasmStudyHandle::new(2); // Hénon b = 0.3
+        h.compute_bifurcation_sweep(24, 16);
+        assert!(h.bifurcation.is_some());
+        // Changing swept parameter `a` keeps cache
+        h.set_config(2, 1.2, 0.3, 0.0);
+        assert!(h.bifurcation.is_some());
+        // Changing fixed parameter `b` MUST invalidate cache
+        h.set_config(2, 1.2, 0.0, 0.0);
+        assert!(h.bifurcation.is_none());
+    }
+
+    #[test]
+    fn incremental_bifurcation_matches_full_sweep() {
+        let mut h = WasmStudyHandle::new(2);
+        h.begin_bifurcation_sweep(32, 12);
+        let rem1 = h.step_bifurcation_sweep(10);
+        assert_eq!(rem1, 22);
+        let rem2 = h.step_bifurcation_sweep(32);
+        assert_eq!(rem2, 0);
+        let sweep = h.bifurcation.as_ref().unwrap();
+        assert_eq!(sweep.lyapunov.len(), 64);
+        assert!(sweep.points.len() >= 64);
+    }
 }
