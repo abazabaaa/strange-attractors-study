@@ -86,3 +86,36 @@ pub fn section_bounds(cfg: &AttractorConfig) -> [f64; 4] {
         AttractorKind::Henon => [-1.5, 1.5, -0.45, 0.45],
     }
 }
+
+/// Exact 4 normalized 3D corners of the Poincaré section patch, derived from
+/// `section_bounds(cfg)` and `cfg.normalize(...)` so the 3D overlay matches
+/// `detect_crossing` and `fixed_points` with zero coordinate drift.
+pub fn section_plane_corners(cfg: &AttractorConfig) -> [[f32; 3]; 4] {
+    let [u_min, u_max, v_min, v_max] = section_bounds(cfg);
+    match cfg.kind {
+        AttractorKind::Lorenz => {
+            let z0 = cfg.p2 - 1.0;
+            [
+                cfg.normalize([u_min, v_min, z0]),
+                cfg.normalize([u_max, v_min, z0]),
+                cfg.normalize([u_max, v_max, z0]),
+                cfg.normalize([u_min, v_max, z0]),
+            ]
+        }
+        AttractorKind::Rossler => {
+            // Half-plane x = 0, y = -u in [-u_max, -u_min], z = v in [v_min, v_max]
+            [
+                cfg.normalize([0.0, -u_min, v_min]),
+                cfg.normalize([0.0, -u_max, v_min]),
+                cfg.normalize([0.0, -u_max, v_max]),
+                cfg.normalize([0.0, -u_min, v_max]),
+            ]
+        }
+        AttractorKind::Henon => [
+            cfg.normalize([u_min, v_min, 0.0]),
+            cfg.normalize([u_max, v_min, 0.0]),
+            cfg.normalize([u_max, v_max, 0.0]),
+            cfg.normalize([u_min, v_max, 0.0]),
+        ],
+    }
+}

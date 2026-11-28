@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Strange Attractors Study — Lorenz, Rössler & Hénon</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <h1>Strange Attractors Study</h1>
+          <span id="backend-badge" class="badge">WebGPU HDR</span>
+        </div>
+        <div class="switcher" role="tablist" aria-label="Attractor selector">
+          <button class="tab active" data-kind="0">Lorenz (1963)</button>
+          <button class="tab" data-kind="1">Rössler (1976)</button>
+          <button class="tab" data-kind="2">Hénon (1976)</button>
+        </div>
+        <div class="top-stats">
+          <span id="stat-points">0 pts</span>
+          <span id="stat-lyap">λ₁ = —</span>
+          <span id="stat-dky">D_KY = —</span>
+        </div>
+      </header>
+      <main class="stage-shell">
+        <div id="viewport" class="viewport">
+          <canvas id="gpu-canvas"></canvas>
+          <canvas id="overlay-canvas"></canvas>
+          <div class="viewport-hint">
+            Drag: orbit / pan · Right-drag or Shift-drag: pan · Scroll: zoom · Double-click: reset view
+          </div>
+        </div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

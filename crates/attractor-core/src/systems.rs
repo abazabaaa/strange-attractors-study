@@ -249,15 +249,18 @@ impl AttractorConfig {
         }
     }
 
+    /// Normalize a state vector into canonical [-1, 1] space in full f64 precision.
+    #[inline]
+    pub fn normalize_f64(&self, s: [f64; 3]) -> [f64; 3] {
+        let (c, scale) = self.view_bounds();
+        let inv = 1.0 / scale;
+        [(s[0] - c[0]) * inv, (s[1] - c[1]) * inv, (s[2] - c[2]) * inv]
+    }
+
     /// Normalize a state vector into canonical [-1, 1] GPU space.
     #[inline]
     pub fn normalize(&self, s: [f64; 3]) -> [f32; 3] {
-        let (c, scale) = self.view_bounds();
-        let inv = 1.0 / scale;
-        [
-            ((s[0] - c[0]) * inv) as f32,
-            ((s[1] - c[1]) * inv) as f32,
-            ((s[2] - c[2]) * inv) as f32,
-        ]
+        let n = self.normalize_f64(s);
+        [n[0] as f32, n[1] as f32, n[2] as f32]
     }
 }
