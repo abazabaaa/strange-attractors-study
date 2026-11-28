@@ -65,18 +65,24 @@ export class TakensPanel {
       }
       ctx.stroke();
 
-      // Visual lag markers at t, t - tau, t - 2*tau
-      const lagSteps = Math.max(1, Math.round(tau / Math.max(dt, 1e-6)));
+      // Visual lag markers at exact fractional lags t, t - tau, t - 2*tau
+      // matching TakensEmbedder::sample_at_lag linear interpolation in Rust
+      const lag = Math.max(1.0, tau / Math.max(dt, 1e-6));
       const markers: [number, string, string][] = [
-        [n - 1, "#ff6b81", "t"],
-        [n - 1 - lagSteps, "#4be3ac", "t−τ"],
-        [n - 1 - 2 * lagSteps, "#5ab8ff", "t−2τ"],
+        [0.0, "#ff6b81", "t"],
+        [lag, "#4be3ac", "t−τ"],
+        [2.0 * lag, "#5ab8ff", "t−2τ"],
       ];
       ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
-      for (const [idx, col, lbl] of markers) {
-        if (idx < 0 || idx >= n) continue;
-        const sx = PAD_L + (idx / (n - 1)) * plotW;
-        const v = Math.max(-1.2, Math.min(1.2, seriesX[idx]));
+      for (const [lagSamples, col, lbl] of markers) {
+        const pos = n - 1 - lagSamples;
+        if (pos < 0 || pos > n - 1) continue;
+        const i0 = Math.floor(pos);
+        const i1 = Math.min(n - 1, i0 + 1);
+        const frac = pos - i0;
+        const raw = seriesX[i0] * (1 - frac) + seriesX[i1] * frac;
+        const sx = PAD_L + (pos / (n - 1)) * plotW;
+        const v = Math.max(-1.2, Math.min(1.2, raw));
         const sy = midY - (v / 1.25) * (plotH * 0.45);
         ctx.fillStyle = col;
         ctx.beginPath();

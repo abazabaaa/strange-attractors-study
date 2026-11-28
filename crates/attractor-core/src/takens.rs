@@ -78,6 +78,45 @@ impl TakensEmbedder {
         ])
     }
 
+    /// Rebuild all valid 3D Takens delay vectors from the current ring buffer
+    /// (used when `tau` changes so the 3D manifold updates immediately even while paused).
+    pub fn rebuild_all(&self, tau: f64, out: &mut Vec<f32>) {
+        out.clear();
+        let lag = (tau / self.dt).max(1.0);
+        let min_samples = (2.0 * lag).ceil() as usize + 1;
+        if self.count <= min_samples {
+            return;
+        }
+        let cap = self.ring.len();
+        let newest = (self.head + cap - 1) % cap;
+        let inv = 1.0 / self.x_scale;
+        let n_valid = self.count - min_samples;
+        // Emit oldest to newest
+        for offset in (0..n_valid).rev() {
+            let l0 = offset as f64;
+            let l1 = l0 + lag;
+            let l2 = l0 + 2.0 * lag;
+            let sample_at = |ls: f64| -> f64 {
+                let i0 = ls.floor() as usize;
+                let i1 = i0 + 1;
+                let frac = ls - (i0 as f64);
+                let p0 = (newest + cap - (i0 % cap)) % cap;
+                let p1 = (newest + cap - (i1 % cap)) % cap;
+                self.ring[p0] * (1.0 - frac) + self.ring[p1] * frac
+            };
+            let x0 = sample_at(l0);
+            let x1 = sample_at(l1);
+            let x2 = sample_at(l2);
+            let metric = (0.5 + 0.5 * ((x0 - self.x_center) * inv).tanh()) as f32;
+            out.extend_from_slice(&[
+                ((x0 - self.x_center) * inv) as f32,
+                ((x1 - self.x_center) * inv) as f32,
+                ((x2 - self.x_center) * inv) as f32,
+                metric,
+            ]);
+        }
+    }
+
     /// Copy the most recent `n` normalized x(t) values (oldest to newest) into `out`.
     pub fn recent_series(&self, n: usize, out: &mut Vec<f32>) {
         out.clear();

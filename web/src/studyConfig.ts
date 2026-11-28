@@ -47,6 +47,8 @@ export interface StudyLens {
   takensMode: boolean;
 }
 
+export const CHAOS_LAMBDA_THRESHOLD = 0.015;
+
 export const ATTRACTORS: Record<AttractorKind, AttractorMeta> = {
   0: {
     kind: 0,
@@ -55,7 +57,7 @@ export const ATTRACTORS: Record<AttractorKind, AttractorMeta> = {
     equations: ["dx/dt = σ(y − x)", "dy/dt = x(ρ − z) − y", "dz/dt = xy − βz"],
     params: [
       { key: "p1", symbol: "σ", label: "Prandtl σ", min: 1, max: 25, step: 0.1, defaultValue: 10 },
-      { key: "p2", symbol: "ρ", label: "Rayleigh ρ", min: 0.5, max: 55, step: 0.1, defaultValue: 28, swept: true },
+      { key: "p2", symbol: "ρ", label: "Rayleigh ρ", min: 0.5, max: 45, step: 0.1, defaultValue: 28, swept: true },
       { key: "p3", symbol: "β", label: "Geometry β", min: 0.2, max: 6, step: 0.05, defaultValue: 8 / 3 },
     ],
     sweptIndex: 1,
@@ -63,7 +65,7 @@ export const ATTRACTORS: Record<AttractorKind, AttractorMeta> = {
     poincareTitle: "Poincaré Σ: z = ρ − 1 (dz/dt > 0)",
     poincareAxes: ["x", "y"],
     tauRange: [0.02, 0.35, 0.005],
-    defaultTau: 0.12,
+    defaultTau: 0.14,
   },
   1: {
     kind: 1,
@@ -73,7 +75,7 @@ export const ATTRACTORS: Record<AttractorKind, AttractorMeta> = {
     params: [
       { key: "p1", symbol: "a", label: "Spiral a", min: 0.05, max: 0.35, step: 0.005, defaultValue: 0.2 },
       { key: "p2", symbol: "b", label: "Lift b", min: 0.05, max: 0.6, step: 0.005, defaultValue: 0.2 },
-      { key: "p3", symbol: "c", label: "Fold c", min: 1.5, max: 7.5, step: 0.02, defaultValue: 5.7, swept: true },
+      { key: "p3", symbol: "c", label: "Fold c", min: 1.5, max: 6.2, step: 0.02, defaultValue: 5.7, swept: true },
     ],
     sweptIndex: 2,
     sweptSymbol: "c",
@@ -94,7 +96,7 @@ export const ATTRACTORS: Record<AttractorKind, AttractorMeta> = {
     year: 1976,
     equations: ["xₙ₊₁ = 1 − a·xₙ² + yₙ", "yₙ₊₁ = b·xₙ"],
     params: [
-      { key: "p1", symbol: "a", label: "Fold a", min: 0.2, max: 1.45, step: 0.005, defaultValue: 1.4, swept: true },
+      { key: "p1", symbol: "a", label: "Fold a", min: 0.2, max: 1.42, step: 0.005, defaultValue: 1.4, swept: true },
       { key: "p2", symbol: "b", label: "Dissipation b", min: 0.0, max: 0.45, step: 0.005, defaultValue: 0.3 },
     ],
     sweptIndex: 0,
@@ -111,7 +113,7 @@ export const STUDY_LENSES: StudyLens[] = [
     id: "invariant",
     label: "1. Invariant Measure",
     headline: "Order in the Aggregate",
-    body: "Individual chaotic paths are unpredictable, but millions of iterations converge onto a stable probability density (SRB invariant measure) with fractal Kaplan–Yorke dimension D_KY.",
+    body: "Individual chaotic paths are unpredictable, but millions of iterations trace a stable empirical occupancy density (invariant measure on a chaotic attractor) with fractal Kaplan–Yorke dimension D_KY.",
     showTwins: false,
     showFixedPoints: true,
     showPoincarePlane: false,
@@ -141,7 +143,7 @@ export const STUDY_LENSES: StudyLens[] = [
     id: "bifurcation",
     label: "4. Route to Chaos",
     headline: "Period-Doubling & Feigenbaum Universality (δ ≈ 4.669)",
-    body: "Drag along the bottom bifurcation diagram to sweep the control parameter live. Watch Rössler cascade 1 → 2 → 4 → 8 → chaos while λ₁ crosses zero from negative (periodic) to positive (chaotic).",
+    body: "Drag along the bottom bifurcation diagram to sweep the control parameter live. Watch Rössler cascade 1 → 2 → 4 → 8 → chaos as λ₁ rises from neutral (≈ 0 on periodic flow orbits) into positive chaos (λ₁ > 0).",
     showTwins: false,
     showFixedPoints: true,
     showPoincarePlane: true,
@@ -150,8 +152,8 @@ export const STUDY_LENSES: StudyLens[] = [
   {
     id: "takens",
     label: "5. Takens Reconstruction",
-    headline: "Rebuilding 3D Geometry from One Scalar x(t)",
-    body: "Takens' embedding theorem proves that plotting delayed copies (x(t), x(t−τ), x(t−2τ)) from a single measured signal reconstructs a manifold topologically equivalent to the hidden full attractor. Adjust τ to unfold it.",
+    headline: "3-Coordinate Delay Reconstruction from x(t)",
+    body: "Plotting delayed copies (x(t), x(t−τ), x(t−2τ)) from one scalar observable produces a 3D delay reconstruction whose geometric fidelity depends on the observable and lag τ (Takens' theorem guarantees a generic embedding in dimension ≥ 2m + 1).",
     showTwins: false,
     showFixedPoints: false,
     showPoincarePlane: false,
@@ -172,15 +174,24 @@ export function clampParam(spec: ParamSpec, value: number): number {
   return Math.max(spec.min, Math.min(spec.max, value));
 }
 
-export function classifyRegime(lambda1: number, escaped: boolean): {
+export function classifyRegime(
+  lambda1: number,
+  escaped: boolean,
+  isStationary = false
+): {
   label: string;
   tone: "chaos" | "periodic" | "fixed" | "escaped";
 } {
   if (escaped) return { label: "Escaped", tone: "escaped" };
+  if (isStationary) {
+    if (Number.isFinite(lambda1) && lambda1 > CHAOS_LAMBDA_THRESHOLD) {
+      return { label: "Settling / Transient", tone: "fixed" };
+    }
+    return { label: "Fixed Point", tone: "fixed" };
+  }
   if (!Number.isFinite(lambda1)) return { label: "Superstable Cycle", tone: "periodic" };
-  if (lambda1 > 0.015) return { label: "Strange Attractor", tone: "chaos" };
-  if (lambda1 > -0.015) return { label: "Periodic Limit Cycle", tone: "periodic" };
-  return { label: "Fixed Point", tone: "fixed" };
+  if (lambda1 > CHAOS_LAMBDA_THRESHOLD) return { label: "Strange Attractor", tone: "chaos" };
+  return { label: "Periodic Cycle", tone: "periodic" };
 }
 
 /** Map a swept parameter value to canvas X coordinate inside [padLeft, width - padRight]. */

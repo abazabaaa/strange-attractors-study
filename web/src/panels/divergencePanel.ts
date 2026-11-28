@@ -1,6 +1,7 @@
 // Live log10|Delta x(t)| twin-trajectory divergence plot with theoretical
 // exponential slope (lambda_1 / ln 10) * t and prediction horizon marker t_pred.
 
+import { CHAOS_LAMBDA_THRESHOLD } from "../studyConfig";
 import { TelemetrySnapshot } from "../wasmBridge";
 
 const PAD_L = 34;
@@ -52,14 +53,22 @@ export class DivergencePanel {
     ctx.strokeRect(PAD_L, PAD_T, plotW, plotH);
 
     const count = Math.floor(history.length / 2);
-    const tMax = Math.max(count > 0 ? history[(count - 1) * 2] : 10, tel.tPredHorizon > 0 ? tel.tPredHorizon * 1.25 : 10, 1);
+    const hasChaosHorizon =
+      Number.isFinite(tel.lambda1) &&
+      tel.lambda1 > CHAOS_LAMBDA_THRESHOLD &&
+      tel.tPredHorizon > 0;
+    const tMax = Math.max(
+      count > 0 ? history[(count - 1) * 2] : 10,
+      hasChaosHorizon ? tel.tPredHorizon * 1.25 : 10,
+      1
+    );
 
     const mapX = (t: number) => PAD_L + Math.max(0, Math.min(1, t / tMax)) * plotW;
     const mapY = (lg: number) =>
       PAD_T + (1 - Math.max(0, Math.min(1, (lg - yMin) / (yMax - yMin)))) * plotH;
 
     // Theoretical exponential growth line: log10(eps0) + (lambda1 / ln 10) * t
-    if (Number.isFinite(tel.lambda1) && tel.lambda1 > 0.01 && tel.eps0 > 0) {
+    if (hasChaosHorizon && tel.eps0 > 0) {
       const logEps = Math.log10(tel.eps0);
       const slope = tel.lambda1 / Math.LN10;
       const tEnd = Math.min(tMax, (yMax - logEps) / slope);
@@ -73,8 +82,8 @@ export class DivergencePanel {
       ctx.setLineDash([]);
     }
 
-    // Prediction horizon vertical marker
-    if (tel.tPredHorizon > 0 && tel.tPredHorizon <= tMax) {
+    // Prediction horizon vertical marker (unified threshold with theoretical line)
+    if (hasChaosHorizon && tel.tPredHorizon <= tMax) {
       const hx = mapX(tel.tPredHorizon);
       ctx.strokeStyle = "rgba(255, 92, 124, 0.45)";
       ctx.setLineDash([2, 3]);

@@ -17,6 +17,7 @@ export interface TelemetrySnapshot {
   phaseDim: number;
   lyapTime: number;
   eps0: number;
+  isStationary: boolean;
 }
 
 export interface BifurcationData {
@@ -200,7 +201,7 @@ export class StudyWasmBridge {
   }
 
   getTelemetry(): TelemetrySnapshot {
-    const v = this.f32View(this.ex.study_telemetry_ptr(this.ptr), 12);
+    const v = this.f32View(this.ex.study_telemetry_ptr(this.ptr), 13);
     return {
       lambda1: v[0],
       lambda2: v[1],
@@ -214,6 +215,7 @@ export class StudyWasmBridge {
       phaseDim: Math.round(v[9]),
       lyapTime: v[10],
       eps0: v[11],
+      isStationary: v[12] > 0.5,
     };
   }
 }

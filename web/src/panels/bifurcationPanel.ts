@@ -74,10 +74,12 @@ export class BifurcationPanel {
   render(
     kind: AttractorKind,
     data: BifurcationData,
-    currentParam: number,
+    params: [number, number, number],
     progress: number
   ): void {
     this.lastData = data;
+    const meta = ATTRACTORS[kind];
+    const currentParam = params[meta.sweptIndex];
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
@@ -103,9 +105,13 @@ export class BifurcationPanel {
     const { paramMin, paramMax, valMin, valMax, points, lyapunov } = data;
     const valSpan = Math.max(valMax - valMin, 1e-6);
 
-    // Feigenbaum markers (e.g. Rossler period doubling cascade)
-    const meta = ATTRACTORS[kind];
-    if (meta.feigenbaumMarkers) {
+    // Feigenbaum markers (only valid when Rossler fixed params a, b are at classic 0.2, 0.2)
+    const showFeigenbaum =
+      kind === 1 &&
+      meta.feigenbaumMarkers &&
+      Math.abs(params[0] - 0.2) < 0.015 &&
+      Math.abs(params[1] - 0.2) < 0.015;
+    if (showFeigenbaum && meta.feigenbaumMarkers) {
       ctx.font = "500 9px ui-monospace, SFMono-Regular, Menlo, monospace";
       for (const m of meta.feigenbaumMarkers) {
         const mx = paramToCanvasX(m.param, paramMin, paramMax, this.cssW, PAD_L, PAD_R);

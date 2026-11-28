@@ -22,12 +22,14 @@ export class PoincarePanel {
   private lastX = 0;
   private lastY = 0;
   private lastBounds: [number, number, number, number] = [-1, 1, -1, 1];
+  private onViewChange?: () => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, onViewChange?: () => void) {
     this.canvas = canvas;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Failed to acquire 2D context for PoincarePanel");
     this.ctx = ctx;
+    this.onViewChange = onViewChange;
     this.bindEvents();
   }
 
@@ -35,6 +37,7 @@ export class PoincarePanel {
     this.zoom = 1.0;
     this.panU = 0;
     this.panV = 0;
+    this.onViewChange?.();
   }
 
   private bindEvents(): void {
@@ -56,6 +59,7 @@ export class PoincarePanel {
       const spanV = (this.lastBounds[3] - this.lastBounds[2]) / this.zoom;
       this.panU -= (dx / plotW) * spanU;
       this.panV += (dy / plotH) * spanV;
+      this.onViewChange?.();
     });
     this.canvas.addEventListener("pointerup", () => {
       this.dragging = false;
@@ -64,8 +68,22 @@ export class PoincarePanel {
       "wheel",
       (e) => {
         e.preventDefault();
+        const rect = this.canvas.getBoundingClientRect();
+        const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
+        const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
+        const fx = Math.max(0, Math.min(1, (e.clientX - rect.left - PAD_L) / plotW)) - 0.5;
+        const fy = 0.5 - Math.max(0, Math.min(1, (e.clientY - rect.top - PAD_T) / plotH));
+
+        const baseU = this.lastBounds[1] - this.lastBounds[0];
+        const baseV = this.lastBounds[3] - this.lastBounds[2];
+        const uCursor = this.panU + (fx * baseU) / this.zoom;
+        const vCursor = this.panV + (fy * baseV) / this.zoom;
+
         const factor = Math.exp(-e.deltaY * 0.0018);
         this.zoom = Math.max(0.5, Math.min(200, this.zoom * factor));
+        this.panU = uCursor - (fx * baseU) / this.zoom;
+        this.panV = vCursor - (fy * baseV) / this.zoom;
+        this.onViewChange?.();
       },
       { passive: false }
     );
@@ -89,7 +107,30 @@ export class PoincarePanel {
     points: Float32Array,
     bounds: [number, number, number, number]
   ): void {
-    this.lastBounds = bounds;
+    // Auto-expand nominal bounds if actual crossings extend outside (e.g. Henon b = 0.45)
+    let effUMin = bounds[0];
+    let effUMax = bounds[1];
+    let effVMin = bounds[2];
+    let effVMax = bounds[3];
+    const count = Math.floor(points.length / 3);
+    for (let i = 0; i < count; i++) {
+      const u = points[i * 3];
+      const v = points[i * 3 + 1];
+      if (u < effUMin) effUMin = u;
+      if (u > effUMax) effUMax = u;
+      if (v < effVMin) effVMin = v;
+      if (v > effVMax) effVMax = v;
+    }
+    if (effUMin < bounds[0] || effUMax > bounds[1] || effVMin < bounds[2] || effVMax > bounds[3]) {
+      const padU = (effUMax - effUMin) * 0.08 + 0.05;
+      const padV = (effVMax - effVMin) * 0.08 + 0.05;
+      effUMin -= padU;
+      effUMax += padU;
+      effVMin -= padV;
+      effVMax += padV;
+    }
+    const effBounds: [number, number, number, number] = [effUMin, effUMax, effVMin, effVMax];
+    this.lastBounds = effBounds;
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
@@ -100,10 +141,10 @@ export class PoincarePanel {
     const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
     const plotH = Math.max(1, this.cssH - PAD_T - PAD_B);
 
-    const midU = (bounds[0] + bounds[1]) * 0.5 + this.panU;
-    const midV = (bounds[2] + bounds[3]) * 0.5 + this.panV;
-    const halfU = ((bounds[1] - bounds[0]) * 0.5) / this.zoom;
-    const halfV = ((bounds[3] - bounds[2]) * 0.5) / this.zoom;
+    const midU = (effBounds[0] + effBounds[1]) * 0.5 + this.panU;
+    const midV = (effBounds[2] + effBounds[3]) * 0.5 + this.panV;
+    const halfU = ((effBounds[1] - effBounds[0]) * 0.5) / this.zoom;
+    const halfV = ((effBounds[3] - effBounds[2]) * 0.5) / this.zoom;
     const uMin = midU - halfU;
     const uMax = midU + halfU;
     const vMin = midV - halfV;
@@ -122,7 +163,6 @@ export class PoincarePanel {
     ctx.rect(PAD_L, PAD_T, plotW, plotH);
     ctx.clip();
 
-    const count = Math.floor(points.length / 3);
     for (let i = 0; i < count; i++) {
       const u = points[i * 3];
       const v = points[i * 3 + 1];

@@ -81,7 +81,10 @@ async function boot(): Promise<void> {
   ]);
 
   const overlay = new OverlayRenderer(overlayCanvas);
-  const poincarePanel = new PoincarePanel(poincareCanvas);
+  let poincareDirty = true;
+  const poincarePanel = new PoincarePanel(poincareCanvas, () => {
+    poincareDirty = true;
+  });
   const divergencePanel = new DivergencePanel(divCanvas);
   const takensPanel = new TakensPanel(takensCanvas);
   const camera = new StudyCamera();
@@ -95,6 +98,9 @@ async function boot(): Promise<void> {
   let clearNext = true;
   let bifurcRemaining = 0;
   let bifurcDirty = true;
+  let panelsDirty = true;
+  let cachedPhasePoints = new Float32Array(0);
+  let lastTakensLen = -1;
 
   const sliderInputs: HTMLInputElement[] = [];
   const sliderReadouts: HTMLSpanElement[] = [];
@@ -122,7 +128,11 @@ async function boot(): Promise<void> {
     wasm.setConfig(kind, params[0], params[1], params[2]);
     wasm.setTakensTau(tau);
     syncView2d();
+    cachedPhasePoints = new Float32Array(0);
+    lastTakensLen = -1;
     clearNext = true;
+    panelsDirty = true;
+    poincareDirty = true;
     if (resetBifurcation) {
       startBifurcationSweep();
     } else {
@@ -268,6 +278,8 @@ async function boot(): Promise<void> {
     tau = Number(tauSlider.value);
     tauReadout.textContent = `τ = ${tau.toFixed(meta.tauRange[2] >= 1 ? 0 : 3)}`;
     wasm.setTakensTau(tau);
+    lastTakensLen = -1;
+    panelsDirty = true;
     if (takensMode) clearNext = true;
   });
 
@@ -359,6 +371,7 @@ async function boot(): Promise<void> {
   }
 
   rebuildParameterControls();
+  wasm.setTakensTau(tau);
   applyLens("invariant");
   resizeAll();
   startBifurcationSweep();
@@ -376,27 +389,51 @@ async function boot(): Promise<void> {
     }
 
     const centered2d = kind === 2 && !takensMode;
-    const needDensity = !paused && (clearNext || takensMode || !gpuRenderer.isConverged());
+    const needDensity = !paused && (clearNext || !gpuRenderer.isConverged());
 
     if (!paused) {
-      const batch = needDensity ? (kind === 2 ? 28000 : 18000) : 0;
+      const batch = needDensity || takensMode ? (kind === 2 ? 28000 : 18000) : 0;
       const twinSubsteps = chkTwins.checked ? (kind === 2 ? 1 : 4) : 0;
       wasm.stepBatch(batch, twinSubsteps);
+      if (batch > 0 && !takensMode) {
+        const fresh = wasm.getPointBatch();
+        if (fresh.length > 0) {
+          cachedPhasePoints = new Float32Array(fresh);
+        }
+      }
+      panelsDirty = true;
+      poincareDirty = true;
     }
 
     const rect = viewport.getBoundingClientRect();
     const aspect = rect.width / Math.max(rect.height, 1);
     const mvp = camera.buildMatrix(aspect, centered2d);
 
-    if (needDensity || clearNext) {
-      const pts = takensMode ? wasm.getTakensPoints() : wasm.getPointBatch();
-      gpuRenderer.render(pts, {
+    if (takensMode) {
+      const takensPts = wasm.getTakensPoints();
+      if (clearNext || (!paused && takensPts.length !== lastTakensLen)) {
+        gpuRenderer.render(takensPts, {
+          mvp,
+          paletteId: kind,
+          exposure: 1.65,
+          gamma: 0.92,
+          densityScale: kind === 2 ? 1.8 : 1.0,
+          clearAccum: true,
+        });
+        lastTakensLen = takensPts.length;
+        clearNext = false;
+      }
+    } else if (needDensity || clearNext) {
+      const livePts = wasm.getPointBatch();
+      // When paused (or converged then Reset View), reproject cached points instead of blanking
+      const ptsToDraw = livePts.length > 0 ? livePts : cachedPhasePoints;
+      gpuRenderer.render(ptsToDraw, {
         mvp,
         paletteId: kind,
-        exposure: takensMode ? 1.65 : 1.35,
+        exposure: 1.35,
         gamma: 0.92,
         densityScale: kind === 2 ? 1.8 : 1.0,
-        clearAccum: clearNext || takensMode,
+        clearAccum: clearNext,
       });
       clearNext = false;
     }
@@ -419,18 +456,21 @@ async function boot(): Promise<void> {
     });
 
     const tel = wasm.getTelemetry();
-    const meta = ATTRACTORS[kind];
 
     if (bifurcDirty) {
       const bifData = wasm.getBifurcation();
       const progress = 1 - bifurcRemaining / BIFURC_COLS;
-      bifurcationPanel.render(kind, bifData, params[meta.sweptIndex], progress);
+      bifurcationPanel.render(kind, bifData, params, progress);
       bifurcDirty = false;
     }
 
-    // Update secondary panels & numeric telemetry at ~20 Hz (every 3rd frame)
-    if (frameCounter % 3 === 0) {
+    if (poincareDirty && (frameCounter % 3 === 0 || paused)) {
       poincarePanel.render(kind, wasm.getPoincarePoints(), wasm.getPoincareBounds());
+      poincareDirty = false;
+    }
+
+    // Update secondary panels & numeric telemetry only when data changed (avoids idle redraws when paused)
+    if (panelsDirty && (frameCounter % 3 === 0 || paused)) {
       divergencePanel.render(wasm.getDivergenceHistory(), tel);
       const dt = kind === 0 ? 0.005 : kind === 1 ? 0.02 : 1.0;
       takensPanel.render(wasm.getSeriesX(), tau, dt);
@@ -456,9 +496,10 @@ async function boot(): Promise<void> {
       mSum.textContent = fmtNum(sum, 2);
       mTpred.textContent = tel.tPredHorizon > 0 ? `${tel.tPredHorizon.toFixed(1)}` : "∞";
 
-      const reg = classifyRegime(tel.lambda1, tel.escaped);
+      const reg = classifyRegime(tel.lambda1, tel.escaped, tel.isStationary);
       regimeBadge.textContent = reg.label;
       regimeBadge.className = `regime-badge ${reg.tone}`;
+      panelsDirty = false;
     }
 
     requestAnimationFrame(frame);

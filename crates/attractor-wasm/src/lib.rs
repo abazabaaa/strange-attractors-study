@@ -9,7 +9,8 @@ use attractor_core::poincare::{detect_crossing, section_bounds, section_plane_co
 use attractor_core::systems::{AttractorConfig, AttractorKind};
 use attractor_core::takens::TakensEmbedder;
 
-const TELEMETRY_LEN: usize = 12;
+const TELEMETRY_LEN: usize = 13;
+const CHAOS_LAMBDA_THRESHOLD: f64 = 0.015;
 
 pub struct WasmStudyHandle {
     cfg: AttractorConfig,
@@ -117,7 +118,7 @@ impl WasmStudyHandle {
 
     pub fn set_takens_tau(&mut self, tau: f64) {
         self.takens_tau = tau.max(self.dt);
-        self.takens_points.clear();
+        self.takens.rebuild_all(self.takens_tau, &mut self.takens_points);
     }
 
     pub fn reset_twin(&mut self, eps0: f64) {
@@ -226,84 +227,90 @@ impl WasmStudyHandle {
 
     pub fn step_batch(&mut self, count: usize, twin_substeps: usize) -> usize {
         self.point_batch.clear();
-        if self.escaped || count == 0 {
+        if self.escaped {
             self.refresh_telemetry();
             return 0;
         }
-        let n_walkers = self.walkers.len();
-        let per_walker = (count / n_walkers).max(1);
         let mut generated = 0usize;
+        if count > 0 {
+            let n_walkers = self.walkers.len();
+            let per_walker = (count / n_walkers).max(1);
 
-        for w in 0..n_walkers {
-            let mut s = self.walkers[w];
-            for _ in 0..per_walker {
-                let prev = s;
-                s = step_state(&self.cfg, s, self.dt);
-                if is_escaped(&self.cfg, s) {
-                    self.escaped = true;
+            for w in 0..n_walkers {
+                let mut s = self.walkers[w];
+                for _ in 0..per_walker {
+                    let prev = s;
+                    s = step_state(&self.cfg, s, self.dt);
+                    if is_escaped(&self.cfg, s) {
+                        self.escaped = true;
+                        break;
+                    }
+                    let metric = self.cfg.point_metric(s);
+                    if self.view2d_active && self.cfg.kind.is_discrete() {
+                        let n = self.cfg.normalize_f64(s);
+                        let dx = n[0] - self.view2d_cx;
+                        let dy = n[1] - self.view2d_cy;
+                        if dx.abs() <= self.view2d_half_w * 1.08
+                            && dy.abs() <= self.view2d_half_h * 1.08
+                        {
+                            self.point_batch
+                                .extend_from_slice(&[dx as f32, dy as f32, 0.0, metric]);
+                        }
+                    } else {
+                        let norm = self.cfg.normalize(s);
+                        self.point_batch
+                            .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
+                    }
+                    generated += 1;
+
+                    if w < 2 {
+                        if let Some(cross) = detect_crossing(&self.cfg, prev, s) {
+                            self.poincare_points.extend_from_slice(&[
+                                cross.u as f32,
+                                cross.v as f32,
+                                cross.metric,
+                            ]);
+                        }
+                    }
+
+                    if w == 0 {
+                        self.takens.push(s[0]);
+                        if let Some(rec) = self.takens.reconstruct(self.takens_tau) {
+                            self.takens_points
+                                .extend_from_slice(&[rec[0], rec[1], rec[2], metric]);
+                        }
+                    }
+                }
+                self.walkers[w] = s;
+                if self.escaped {
                     break;
                 }
-                let metric = self.cfg.point_metric(s);
-                if self.view2d_active && self.cfg.kind.is_discrete() {
-                    let n = self.cfg.normalize_f64(s);
-                    let dx = n[0] - self.view2d_cx;
-                    let dy = n[1] - self.view2d_cy;
-                    if dx.abs() <= self.view2d_half_w * 1.08 && dy.abs() <= self.view2d_half_h * 1.08 {
-                        self.point_batch
-                            .extend_from_slice(&[dx as f32, dy as f32, 0.0, metric]);
-                    }
-                } else {
-                    let norm = self.cfg.normalize(s);
-                    self.point_batch
-                        .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
-                }
-                generated += 1;
-
-                if w < 2 {
-                    if let Some(cross) = detect_crossing(&self.cfg, prev, s) {
-                        self.poincare_points.extend_from_slice(&[
-                            cross.u as f32,
-                            cross.v as f32,
-                            cross.metric,
-                        ]);
-                    }
-                }
-
-                if w == 0 {
-                    self.takens.push(s[0]);
-                    if let Some(rec) = self.takens.reconstruct(self.takens_tau) {
-                        self.takens_points
-                            .extend_from_slice(&[rec[0], rec[1], rec[2], metric]);
-                    }
-                }
             }
-            self.walkers[w] = s;
-            if self.escaped {
-                break;
+
+            // Single-pass compaction per batch (eliminates O(batch * capacity) memmove storms)
+            let max_poinc_f = self.max_poincare * 3;
+            if self.poincare_points.len() > max_poinc_f {
+                let excess = self.poincare_points.len() - max_poinc_f;
+                self.poincare_points.drain(0..excess);
             }
+            let max_takens_f = self.max_takens_points * 4;
+            if self.takens_points.len() > max_takens_f {
+                let excess = self.takens_points.len() - max_takens_f;
+                self.takens_points.drain(0..excess);
+            }
+
+            self.total_points += generated as u64;
+            self.takens.recent_series(320, &mut self.series_x);
         }
 
-        // Single-pass compaction per batch (eliminates O(batch * capacity) memmove storms)
-        let max_poinc_f = self.max_poincare * 3;
-        if self.poincare_points.len() > max_poinc_f {
-            let excess = self.poincare_points.len() - max_poinc_f;
-            self.poincare_points.drain(0..excess);
-        }
-        let max_takens_f = self.max_takens_points * 4;
-        if self.takens_points.len() > max_takens_f {
-            let excess = self.takens_points.len() - max_takens_f;
-            self.takens_points.drain(0..excess);
-        }
-
-        self.total_points += generated as u64;
-        self.takens.recent_series(320, &mut self.series_x);
-
-        if self.lyap.step_count < 250_000 {
+        // Always allow Lyapunov refinement and twin divergence to advance even after
+        // GPU density accumulation has converged (count == 0).
+        if !self.escaped && self.lyap.step_count < 250_000 {
             self.lyap
                 .advance(if self.cfg.kind.is_discrete() { 250 } else { 400 });
         }
 
-        if twin_substeps > 0 {
+        if !self.escaped && twin_substeps > 0 {
             self.twin.step(twin_substeps);
         }
 
@@ -358,10 +365,22 @@ impl WasmStudyHandle {
     fn refresh_telemetry(&mut self) {
         let spec = self.lyap.spectrum();
         let l1 = spec.exponents[0];
-        let t_pred = if l1.is_finite() && l1 > 1e-4 {
+        let t_pred = if l1.is_finite() && l1 > CHAOS_LAMBDA_THRESHOLD {
             (1.0 / self.twin.eps0).ln() / l1
         } else {
             f64::INFINITY
+        };
+        let is_stationary = if let Some(&s) = self.walkers.first() {
+            if self.cfg.kind.is_discrete() {
+                let next = self.cfg.map_step(s);
+                let d2 = (next[0] - s[0]).powi(2) + (next[1] - s[1]).powi(2);
+                d2 < 1e-8
+            } else {
+                let r = self.cfg.rhs(s);
+                r[0] * r[0] + r[1] * r[1] + r[2] * r[2] < 1e-6
+            }
+        } else {
+            false
         };
         self.telemetry[0] = spec.exponents[0] as f32;
         self.telemetry[1] = spec.exponents[1] as f32;
@@ -375,6 +394,7 @@ impl WasmStudyHandle {
         self.telemetry[9] = spec.dim as f32;
         self.telemetry[10] = spec.total_time as f32;
         self.telemetry[11] = self.twin.eps0 as f32;
+        self.telemetry[12] = if is_stationary { 1.0 } else { 0.0 };
     }
 }
 
