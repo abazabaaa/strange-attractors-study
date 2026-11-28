@@ -1,11 +1,13 @@
-// High-DPI 2D vector overlay aligned to the exact WebGPU MVP matrix:
-// - Sensitive dependence twin trajectories A (cyan) & B (coral) — connected curves
-//   for continuous flows (Lorenz/Rossler), discrete fading markers for Henon map
-// - Unstable fixed points (O, C+, C- for Lorenz; F-, F+ for Rossler; H+, H- for Henon)
-// - 3D Poincare section plane clipped in homogeneous coordinates using Rust-exported corners
-// - Orientation axis triad derived purely from camera rotation (never clips at close zoom)
+// High-DPI 2D vector overlay & diegetic visual affordances aligned to the
+// exact WebGPU MVP matrix:
+// - Glowing Hero Comet (single path reveal + live Poincare piercing trigger)
+// - Sensitive dependence twins A (cyan) & B (coral)
+// - Unstable fixed points & homogeneous-clipped 3D Poincare plane
+// - Synchronized 3D Poincare piercing spark ripples
+// - Diegetic affordances: animated 3D Orbit ghost ring & Hénon Cantor ◎ dive reticle
 
 import { StudyCamera } from "./camera";
+import { HENON_CANTOR_TARGET } from "./story/levels";
 import { AttractorKind, HeroSpark } from "./wasmBridge";
 
 export interface OverlayState {
@@ -26,12 +28,16 @@ export interface OverlayState {
   heroCount?: number;
   showHero?: boolean;
   heroSpark?: HeroSpark;
+  /** Diegetic affordance signals */
+  pulsePhase?: number;
+  showOrbitHint?: boolean;
+  showCantorReticle?: boolean;
 }
 
 const FIXED_POINT_LABELS: Record<AttractorKind, string[]> = {
-  0: ["O (saddle)", "C+ (unstable)", "C− (unstable)"],
-  1: ["F− (inner)", "F+ (outer)"],
-  2: ["H+ (saddle)", "H− (saddle)"],
+  0: ["O", "C+", "C−"],
+  1: ["F−", "F+"],
+  2: ["H+", "H−"],
 };
 
 export class OverlayRenderer {
@@ -43,6 +49,7 @@ export class OverlayRenderer {
   private lastSparkSeq = 0;
   private sparkAge = 1;
   private sparkPos: [number, number, number] = [0, 0, 0];
+  private lastReticleScreen: [number, number] | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -63,12 +70,18 @@ export class OverlayRenderer {
     this.canvas.height = Math.round(h * dpr);
   }
 
+  /** Returns the current screen-space center of the Hénon Cantor dive reticle (if visible). */
+  getCantorReticleScreen(): [number, number] | null {
+    return this.lastReticleScreen;
+  }
+
   render(state: OverlayState): void {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
 
     const { mvp, camera, kind } = state;
+    const phase = state.pulsePhase ?? 0;
 
     if (
       state.showPoincarePlane &&
@@ -83,7 +96,7 @@ export class OverlayRenderer {
       this.drawFixedPoints(kind, state.fixedPoints, mvp, camera);
     }
 
-    // Track synchronized 3D Poincare piercing spark ripple
+    // Synchronized 3D Poincare piercing spark ripple
     if (state.heroSpark && state.heroSpark.seq > 0) {
       if (state.heroSpark.seq !== this.lastSparkSeq) {
         this.lastSparkSeq = state.heroSpark.seq;
@@ -91,7 +104,7 @@ export class OverlayRenderer {
       }
       this.sparkPos = [state.heroSpark.normX, state.heroSpark.normY, state.heroSpark.normZ];
       if (this.sparkAge < 1) {
-        this.sparkAge = Math.min(1, this.sparkAge + 0.045);
+        this.sparkAge = Math.min(1, this.sparkAge + 0.042);
         if (state.showPoincarePlane && !state.takensMode) {
           this.drawPoincareSpark(this.sparkPos, this.sparkAge, mvp, camera);
         }
@@ -108,13 +121,12 @@ export class OverlayRenderer {
       if (kind === 2) {
         this.drawDiscreteTwinMarkers(state.heroTrail, state.heroCount, "#ffd56b", "#ffffff", mvp, camera);
       } else {
-        this.drawTwinTrail(state.heroTrail, state.heroCount, "#7df4ff", "#ffffff", mvp, camera);
+        this.drawTwinTrail(state.heroTrail, state.heroCount, "#7ef7ff", "#ffffff", mvp, camera);
       }
     }
 
     if (state.showTwins && !state.takensMode && state.twinCount > 1) {
       if (kind === 2) {
-        // Discrete map: draw fading iterate markers (never misleading chords across empty space)
         this.drawDiscreteTwinMarkers(state.twinA, state.twinCount, "#38e8ff", "#d4fbff", mvp, camera);
         this.drawDiscreteTwinMarkers(state.twinB, state.twinCount, "#ff5c7c", "#ffd6de", mvp, camera);
       } else {
@@ -123,7 +135,101 @@ export class OverlayRenderer {
       }
     }
 
+    // Diegetic affordance: Hénon Cantor target reticle locked onto saddle H+
+    if (state.showCantorReticle && kind === 2 && !state.takensMode && camera.zoom2d < 6) {
+      this.drawCantorReticle(camera, mvp, phase);
+    } else {
+      this.lastReticleScreen = null;
+    }
+
+    // Diegetic affordance: gentle animated 3D orbit ring cue (disappears once user drags)
+    if (state.showOrbitHint && !state.takensMode && kind !== 2) {
+      this.drawOrbitHint(phase);
+    }
+
     this.drawAxisTriad(camera, state.takensMode, kind === 2 && !state.takensMode);
+  }
+
+  private drawOrbitHint(phase: number): void {
+    const ctx = this.ctx;
+    const cx = this.cssW * 0.5;
+    const cy = this.cssH - 54;
+    const pulse = 0.5 + 0.5 * Math.sin(phase * 3.0);
+    const shift = Math.sin(phase * 2.4) * 14;
+
+    ctx.save();
+    ctx.globalAlpha = 0.52 + 0.28 * pulse;
+    // Subtle translucent orbit ellipse
+    ctx.strokeStyle = "#38e8ff";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 42, 13, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Moving glowing drag bead on the ellipse
+    const bx = cx + shift;
+    const by = cy + Math.sqrt(Math.max(0, 1 - (shift / 42) ** 2)) * 13;
+    ctx.beginPath();
+    ctx.arc(bx, by, 4.2, 0, Math.PI * 2);
+    ctx.fillStyle = "#38e8ff";
+    ctx.fill();
+
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#bae6fd";
+    const txt = "◀ Drag to Orbit ▶";
+    const w = ctx.measureText(txt).width;
+    ctx.fillText(txt, cx - w * 0.5, cy + 28);
+    ctx.restore();
+  }
+
+  private drawCantorReticle(camera: StudyCamera, mvp: Float32Array, phase: number): void {
+    // Remember: in centered2d Hénon mode, coordinates are offset relative to camera.center2d
+    const relX = HENON_CANTOR_TARGET[0] - camera.center2d[0];
+    const relY = HENON_CANTOR_TARGET[1] - camera.center2d[1];
+    const pt = camera.projectToScreen([relX, relY, 0], mvp, this.cssW, this.cssH);
+    if (!pt) {
+      this.lastReticleScreen = null;
+      return;
+    }
+    this.lastReticleScreen = pt;
+    const [sx, sy] = pt;
+    const pulse = 0.5 + 0.5 * Math.sin(phase * 4.2);
+    const ctx = this.ctx;
+
+    ctx.save();
+    // Outer pulsing target ring
+    ctx.beginPath();
+    ctx.arc(sx, sy, 18 + pulse * 10, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(56, 232, 255, ${(0.35 + 0.45 * (1 - pulse)).toFixed(2)})`;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Inner crisp optical reticle
+    ctx.beginPath();
+    ctx.arc(sx, sy, 11, 0, Math.PI * 2);
+    ctx.strokeStyle = "#ffd56b";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Label pill pointing to the click-to-dive target
+    const lbl = "◎ Click to Dive Into Cantor Layers";
+    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const tw = ctx.measureText(lbl).width;
+    const lx = Math.min(this.cssW - tw - 22, sx + 22);
+    const ly = Math.max(36, sy - 8);
+    ctx.fillStyle = "rgba(9, 14, 26, 0.86)";
+    ctx.strokeStyle = "rgba(255, 213, 107, 0.65)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(lx - 7, ly - 13, tw + 14, 20, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffe599";
+    ctx.fillText(lbl, lx, ly);
+    ctx.restore();
   }
 
   private drawPoincareSpark(
@@ -139,14 +245,14 @@ export class OverlayRenderer {
     const alpha = Math.max(0, 1 - age);
     ctx.save();
     ctx.beginPath();
-    ctx.arc(sx, sy, 4 + age * 22, 0, Math.PI * 2);
+    ctx.arc(sx, sy, 4 + age * 24, 0, Math.PI * 2);
     ctx.strokeStyle = `rgba(255, 224, 102, ${(alpha * 0.95).toFixed(3)})`;
-    ctx.lineWidth = 2.0 * alpha + 0.6;
+    ctx.lineWidth = 2.2 * alpha + 0.6;
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(sx, sy, 3.2 * alpha + 1.2, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(255, 250, 220, ${alpha.toFixed(3)})`;
+    ctx.arc(sx, sy, 3.6 * alpha + 1.2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 252, 225, ${alpha.toFixed(3)})`;
     ctx.fill();
     ctx.restore();
   }
@@ -170,8 +276,8 @@ export class OverlayRenderer {
 
     const label =
       kind === 0
-        ? `Poincaré Σ: z = ρ − 1 (${(params[1] - 1).toFixed(1)})`
-        : "Poincaré Σ: x = 0, y < 0, dx/dt > 0";
+        ? `Σ: z = ${(params[1] - 1).toFixed(1)}`
+        : "Σ: x = 0, y < 0";
 
     ctx.save();
     ctx.beginPath();
@@ -188,14 +294,10 @@ export class OverlayRenderer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Anchor label to a visible corner inside viewport
-    const anchor = clipped.reduce(
-      (best, p) => (p[0] > best[0] ? p : best),
-      clipped[0]
-    );
-    const lx = Math.max(12, Math.min(this.cssW - 220, anchor[0] + 6));
+    const anchor = clipped.reduce((best, p) => (p[0] > best[0] ? p : best), clipped[0]);
+    const lx = Math.max(12, Math.min(this.cssW - 140, anchor[0] + 6));
     const ly = Math.max(20, Math.min(this.cssH - 16, anchor[1] - 6));
-    ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "rgba(186, 230, 253, 0.9)";
     ctx.fillText(label, lx, ly);
     ctx.restore();
@@ -211,7 +313,7 @@ export class OverlayRenderer {
     const count = Math.floor(fixedPoints.length / 4);
     const labels = FIXED_POINT_LABELS[kind];
     ctx.save();
-    ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     for (let i = 0; i < count; i++) {
       const p: [number, number, number] = [
         fixedPoints[i * 4],
@@ -224,25 +326,25 @@ export class OverlayRenderer {
       if (sx < -20 || sx > this.cssW + 20 || sy < -20 || sy > this.cssH + 20) continue;
 
       ctx.beginPath();
-      ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(255, 224, 130, 0.25)";
+      ctx.arc(sx, sy, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255, 224, 130, 0.24)";
       ctx.fill();
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.4;
       ctx.strokeStyle = "#ffd56b";
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.moveTo(sx - 7, sy);
-      ctx.lineTo(sx + 7, sy);
-      ctx.moveTo(sx, sy - 7);
-      ctx.lineTo(sx, sy + 7);
+      ctx.moveTo(sx - 6.5, sy);
+      ctx.lineTo(sx + 6.5, sy);
+      ctx.moveTo(sx, sy - 6.5);
+      ctx.lineTo(sx, sy + 6.5);
       ctx.strokeStyle = "rgba(255, 213, 107, 0.65)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
       const lbl = labels[i] ?? `FP${i}`;
       ctx.fillStyle = "rgba(255, 232, 168, 0.92)";
-      ctx.fillText(lbl, sx + 8, sy - 6);
+      ctx.fillText(lbl, sx + 7, sy - 5);
     }
     ctx.restore();
   }
@@ -283,7 +385,7 @@ export class OverlayRenderer {
       this.cssH
     );
     if (head) {
-      ctx.globalAlpha = 0.35;
+      ctx.globalAlpha = 0.38;
       ctx.beginPath();
       ctx.arc(head[0], head[1], 9, 0, Math.PI * 2);
       ctx.fillStyle = strokeColor;
@@ -308,12 +410,12 @@ export class OverlayRenderer {
   ): void {
     const ctx = this.ctx;
     ctx.save();
-    const segments = 4;
+    const segments = 5;
     const segLen = Math.max(1, Math.floor(count / segments));
     for (let s = 0; s < segments; s++) {
       const start = s * segLen;
       const end = s === segments - 1 ? count - 1 : Math.min(count - 1, (s + 1) * segLen);
-      const alpha = 0.18 + ((s + 1) / segments) * 0.78;
+      const alpha = 0.14 + ((s + 1) / segments) * 0.84;
       ctx.beginPath();
       let started = false;
       for (let i = start; i <= end; i++) {
@@ -336,7 +438,7 @@ export class OverlayRenderer {
       }
       ctx.strokeStyle = strokeColor;
       ctx.globalAlpha = alpha;
-      ctx.lineWidth = 1.3 + (s / segments) * 1.1;
+      ctx.lineWidth = 1.1 + (s / segments) * 1.6;
       ctx.stroke();
     }
 
@@ -348,15 +450,15 @@ export class OverlayRenderer {
       this.cssH
     );
     if (head) {
-      ctx.globalAlpha = 0.35;
+      ctx.globalAlpha = 0.42;
       ctx.beginPath();
-      ctx.arc(head[0], head[1], 8, 0, Math.PI * 2);
+      ctx.arc(head[0], head[1], 9.5, 0, Math.PI * 2);
       ctx.fillStyle = strokeColor;
       ctx.fill();
 
       ctx.globalAlpha = 1.0;
       ctx.beginPath();
-      ctx.arc(head[0], head[1], 3.4, 0, Math.PI * 2);
+      ctx.arc(head[0], head[1], 3.6, 0, Math.PI * 2);
       ctx.fillStyle = headColor;
       ctx.fill();
     }
@@ -365,14 +467,14 @@ export class OverlayRenderer {
 
   private drawAxisTriad(camera: StudyCamera, takensMode: boolean, is2d: boolean): void {
     const ctx = this.ctx;
-    const ox = 54;
-    const oy = this.cssH - 52;
-    const len = 30;
+    const ox = 46;
+    const oy = this.cssH - 44;
+    const len = 28;
     const labels = takensMode ? ["x(t)", "x(t−τ)", "x(t−2τ)"] : ["x", "y", "z"];
     const colors = ["#ff6b81", "#4be3ac", "#5ab8ff"];
 
     ctx.save();
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
 
     if (is2d) {
       const axes: [number, number, string, string][] = [
@@ -393,7 +495,6 @@ export class OverlayRenderer {
       return;
     }
 
-    // Pure camera rotation basis — never clips or drops axes at any zoom distance
     const { right, up } = camera.rotationBasis();
     const worldAxes: [number, number, number][] = [
       [1, 0, 0],

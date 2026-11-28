@@ -1,10 +1,11 @@
-// Live 1D scalar x(t) time-series strip showing the single observable signal
-// used by Takens' delay embedding (x(t), x(t - tau), x(t - 2*tau)).
+// Live 1D scalar x(t) time-series strip showing the single observable wire
+// with animated Red (t), Mint (t-tau), and Blue (t-2*tau) delay connectors
+// matching the exact fractional lag interpolation used in Rust TakensEmbedder.
 
-const PAD_L = 10;
-const PAD_R = 10;
-const PAD_T = 18;
-const PAD_B = 10;
+const PAD_L = 12;
+const PAD_R = 12;
+const PAD_T = 22;
+const PAD_B = 14;
 
 export class TakensPanel {
   private readonly canvas: HTMLCanvasElement;
@@ -32,12 +33,12 @@ export class TakensPanel {
     this.canvas.height = Math.round(h * dpr);
   }
 
-  render(seriesX: Float32Array, tau: number, dt: number): void {
+  render(seriesX: Float32Array, tau: number, dt: number, unfoldScore = 0): void {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
 
-    ctx.fillStyle = "#0a0f1c";
+    ctx.fillStyle = "#090e1a";
     ctx.fillRect(0, 0, this.cssW, this.cssH);
 
     const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
@@ -53,28 +54,27 @@ export class TakensPanel {
 
     const n = seriesX.length;
     if (n >= 2) {
-      ctx.strokeStyle = "#38e8ff";
-      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = "rgba(56, 232, 255, 0.85)";
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       for (let i = 0; i < n; i++) {
         const sx = PAD_L + (i / (n - 1)) * plotW;
         const v = Math.max(-1.2, Math.min(1.2, seriesX[i]));
-        const sy = midY - (v / 1.25) * (plotH * 0.45);
+        const sy = midY - (v / 1.25) * (plotH * 0.44);
         if (i === 0) ctx.moveTo(sx, sy);
         else ctx.lineTo(sx, sy);
       }
       ctx.stroke();
 
-      // Visual lag markers at exact fractional lags t, t - tau, t - 2*tau
-      // matching TakensEmbedder::sample_at_lag linear interpolation in Rust
+      // Exact fractional lag beads matching TakensEmbedder::sample_at_lag
       const lag = Math.max(1.0, tau / Math.max(dt, 1e-6));
-      const markers: [number, string, string][] = [
-        [0.0, "#ff6b81", "t"],
-        [lag, "#4be3ac", "t−τ"],
-        [2.0 * lag, "#5ab8ff", "t−2τ"],
+      const defs: [number, string, string][] = [
+        [0.0, "#ff6b81", "X: t"],
+        [lag, "#4be3ac", "Y: t−τ"],
+        [2.0 * lag, "#5ab8ff", "Z: t−2τ"],
       ];
-      ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
-      for (const [lagSamples, col, lbl] of markers) {
+      const coords: { sx: number; sy: number; col: string; lbl: string }[] = [];
+      for (const [lagSamples, col, lbl] of defs) {
         const pos = n - 1 - lagSamples;
         if (pos < 0 || pos > n - 1) continue;
         const i0 = Math.floor(pos);
@@ -83,17 +83,52 @@ export class TakensPanel {
         const raw = seriesX[i0] * (1 - frac) + seriesX[i1] * frac;
         const sx = PAD_L + (pos / (n - 1)) * plotW;
         const v = Math.max(-1.2, Math.min(1.2, raw));
-        const sy = midY - (v / 1.25) * (plotH * 0.45);
-        ctx.fillStyle = col;
+        const sy = midY - (v / 1.25) * (plotH * 0.44);
+        coords.push({ sx, sy, col, lbl });
+      }
+
+      // Draw horizontal τ bracket linking the 3 delay beads
+      if (coords.length >= 2) {
+        ctx.strokeStyle = "rgba(255, 213, 107, 0.45)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 2]);
         ctx.beginPath();
-        ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
+        ctx.moveTo(coords[0].sx, PAD_T + plotH + 4);
+        ctx.lineTo(coords[coords.length - 1].sx, PAD_T + plotH + 4);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      for (const c of coords) {
+        ctx.strokeStyle = c.col;
+        ctx.globalAlpha = 0.35;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(c.sx, c.sy);
+        ctx.lineTo(c.sx, PAD_T + plotH + 4);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = c.col;
+        ctx.beginPath();
+        ctx.arc(c.sx, c.sy, 4.0, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillText(lbl, Math.max(PAD_L, sx - 12), PAD_T + 8);
+        ctx.strokeStyle = "#090e1a";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
       }
     }
 
-    ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#94a3b8";
-    ctx.fillText(`1D Observable x(t)  ·  τ = ${tau.toFixed(dt >= 1 ? 0 : 3)}`, PAD_L, 12);
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#cbd5e1";
+    ctx.fillText(`1D Wire x(t) · τ = ${tau.toFixed(dt >= 1 ? 0 : 3)}`, PAD_L, 14);
+
+    // Unfolding score pill on right
+    const pct = Math.round(unfoldScore * 100);
+    const scoreTxt = `Unfold ${pct}%`;
+    const sw = ctx.measureText(scoreTxt).width;
+    ctx.fillStyle = pct >= 70 ? "#34d399" : pct >= 40 ? "#ffd56b" : "#94a3b8";
+    ctx.fillText(scoreTxt, PAD_L + plotW - sw, 14);
   }
 }

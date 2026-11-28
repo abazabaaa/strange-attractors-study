@@ -3,39 +3,38 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Strange Attractors Study — Lorenz, Rössler & Hénon</title>
+    <title>Strange Attractors — Interactive Visual Story & Mastery Lab</title>
   </head>
   <body>
     <div id="app">
       <header class="topbar">
         <div class="brand">
           <span class="brand-dot"></span>
-          <h1>Strange Attractors Study</h1>
+          <h1>Strange Attractors</h1>
           <span id="backend-badge" class="badge">WebGPU HDR</span>
         </div>
 
         <div class="switcher" role="tablist" aria-label="Attractor selector">
-          <button class="tab active" data-kind="0">Lorenz (1963)</button>
-          <button class="tab" data-kind="1">Rössler (1976)</button>
-          <button class="tab" data-kind="2">Hénon (1976)</button>
+          <button class="tab active" data-kind="0">Lorenz</button>
+          <button class="tab" data-kind="1">Rössler</button>
+          <button class="tab" data-kind="2">Hénon</button>
         </div>
 
         <div class="top-stats">
-          <span id="stat-points">0.00M pts</span>
-          <span id="stat-lyap">λ₁ = —</span>
-          <span id="stat-dky">D_KY = —</span>
+          <span id="stat-points">0k</span>
+          <span id="stat-lyap">λ₁ —</span>
+          <span id="stat-dky">D —</span>
+          <span id="star-counter" class="star-counter" title="Mastery stars earned">★ 0/15</span>
         </div>
       </header>
 
-      <nav class="lens-bar" aria-label="Go One Level Lower study lenses">
-        <span class="lens-prefix">STUDY LENS</span>
-        <div id="lens-buttons" class="lens-buttons"></div>
+      <nav class="level-bar" aria-label="Story levels">
+        <div id="level-buttons" class="level-buttons"></div>
         <div class="viewport-actions">
-          <button id="btn-mode-toggle" class="mini-btn" title="Toggle True Phase Space vs Takens Delay Embedding">
-            View: True Phase Space
-          </button>
+          <button id="btn-replay" class="mini-btn accent-btn" title="Replay level animation">▶ Demo</button>
+          <button id="btn-mode-toggle" class="mini-btn" title="Switch True 3D Phase Space vs Takens Embedding">Phase 3D</button>
           <button id="btn-pause" class="mini-btn">Pause</button>
-          <button id="btn-reset-view" class="mini-btn">Reset View</button>
+          <button id="btn-reset-view" class="mini-btn">Reset</button>
         </div>
       </nav>
 
@@ -45,47 +44,64 @@
             <canvas id="gpu-canvas"></canvas>
             <canvas id="overlay-canvas"></canvas>
 
-            <aside id="insight-card" class="insight-card">
-              <div class="insight-head">
-                <strong id="insight-title">Order in the Aggregate</strong>
-                <button id="insight-close" class="icon-btn" aria-label="Toggle insight">×</button>
-              </div>
-              <p id="insight-body"></p>
-            </aside>
-
-            <div class="viewport-hint">
-              Drag: orbit/pan · Right/Shift-drag: pan · Scroll: zoom · Double-click: reset
+            <!-- Minimal floating 1-line whisper bar (replaces dense text walls!) -->
+            <div id="story-pill" class="story-pill">
+              <span id="story-dot" class="story-dot"></span>
+              <span id="story-caption">One deterministic path — never repeating</span>
+              <span id="story-progress-bar" class="story-progress"></span>
             </div>
+
+            <!-- Compact interactive Mastery Goals HUD (3 progressive stars per level) -->
+            <div id="goals-hud" class="goals-hud"></div>
+
+            <!-- Celebration toast when a real mathematical goal unlocks -->
+            <div id="unlock-toast" class="unlock-toast hidden"></div>
+
+            <!-- Floating quick Cantor Dive button on Hénon in Level III/Lab -->
+            <button id="btn-cantor-dive" class="floating-action hidden">
+              ◎ Dive Into Cantor Layers
+            </button>
           </div>
 
-          <section class="bottom-strip">
-            <div class="panel-box bif-box">
+          <section id="bottom-strip" class="bottom-strip hidden">
+            <div id="bif-box" class="panel-box bif-box">
               <canvas id="bifurcation-canvas"></canvas>
+              <button id="btn-bif-sweep" class="panel-overlay-btn" title="Animate parameter sweep">
+                ▶ Sweep
+              </button>
             </div>
-            <div class="panel-box poincare-box">
+            <div id="poincare-box" class="panel-box poincare-box">
               <canvas id="poincare-canvas"></canvas>
+            </div>
+            <div id="takens-bottom-box" class="panel-box takens-bottom-box hidden">
+              <canvas id="takens-bottom-canvas"></canvas>
+              <div class="tau-dock">
+                <span class="tau-tag">τ</span>
+                <input id="tau-bottom-slider" type="range" min="0.01" max="0.35" step="0.005" value="0.14" />
+                <span id="tau-bottom-val" class="mono-val">0.140</span>
+              </div>
             </div>
           </section>
         </div>
 
-        <aside class="inspector">
-          <section class="card">
+        <aside id="inspector" class="inspector hidden">
+          <section id="card-params" class="card">
             <div class="card-head">
-              <h2>Equations & Parameters</h2>
-              <button id="btn-reset-params" class="link-btn">Reset Classic</button>
+              <h2>System & Controls</h2>
+              <button id="btn-reset-params" class="link-btn">Reset</button>
             </div>
             <div id="equations-box" class="equations"></div>
             <div id="param-sliders" class="sliders"></div>
           </section>
 
-          <section class="card">
+          <section id="card-lyap" class="card">
             <div class="card-head">
-              <h2>Lyapunov Spectrum & Dimension</h2>
-              <span id="regime-badge" class="regime-badge chaos">Strange Attractor</span>
+              <h2>Lyapunov & Dimension</h2>
+              <span id="regime-badge" class="regime-badge chaos">Chaos</span>
             </div>
             <div class="metric-grid">
               <div class="metric">
-                <span class="metric-label">λ₁ (max)</span>
+                <span class="metric-label">λ₁</span>
                 <span id="m-l1" class="metric-val">—</span>
               </div>
               <div class="metric">
@@ -97,43 +113,52 @@
                 <span id="m-l3" class="metric-val">—</span>
               </div>
               <div class="metric">
-                <span class="metric-label">D_KY (fractal)</span>
+                <span class="metric-label">D_KY</span>
                 <span id="m-dky" class="metric-val accent">—</span>
               </div>
               <div class="metric">
-                <span class="metric-label">∑λᵢ (dissipation)</span>
+                <span class="metric-label">∑λᵢ</span>
                 <span id="m-sum" class="metric-val">—</span>
               </div>
               <div class="metric">
-                <span class="metric-label">t_pred (horizon)</span>
+                <span class="metric-label">t_pred</span>
                 <span id="m-tpred" class="metric-val gold">—</span>
               </div>
             </div>
           </section>
 
-          <section class="card">
+          <section id="card-split" class="card">
             <div class="card-head">
-              <h2>Overlays & Twin Perturbation</h2>
-              <button id="btn-perturb" class="link-btn">Perturb ε₀ = 10⁻⁶</button>
+              <h2>Twin Divergence</h2>
+              <button id="btn-perturb" class="pulse-btn">◎ Split Twins</button>
+            </div>
+            <div class="eps-row" role="group" aria-label="Initial separation epsilon">
+              <span class="eps-label">ε₀</span>
+              <button class="eps-chip" data-eps="1e-2">10⁻²</button>
+              <button class="eps-chip" data-eps="1e-4">10⁻⁴</button>
+              <button class="eps-chip active" data-eps="1e-6">10⁻⁶</button>
+              <button class="eps-chip" data-eps="1e-8">10⁻⁸</button>
+              <button class="eps-chip" data-eps="1e-10">10⁻¹⁰</button>
             </div>
             <div class="toggle-row">
-              <label><input type="checkbox" id="chk-twins" /> Twins (A/B)</label>
+              <label><input type="checkbox" id="chk-twins" /> Twins</label>
               <label><input type="checkbox" id="chk-fixed" checked /> Equilibria</label>
-              <label><input type="checkbox" id="chk-poincare" /> Poincaré Σ</label>
+              <label><input type="checkbox" id="chk-poincare" /> Slice Σ</label>
             </div>
             <div class="mini-plot">
               <canvas id="divergence-canvas"></canvas>
             </div>
           </section>
 
-          <section class="card">
+          <section id="card-takens" class="card">
             <div class="card-head">
-              <h2>Takens' Delay Embedding</h2>
-              <span id="tau-readout" class="mono-val">τ = 0.120</span>
+              <h2>Delay Unfolding</h2>
+              <span id="tau-readout" class="mono-val">τ = 0.140</span>
             </div>
             <div class="slider-row">
-              <label for="tau-slider">Delay τ</label>
-              <input id="tau-slider" type="range" min="0.02" max="0.35" step="0.005" value="0.12" />
+              <label for="tau-slider">Lag τ</label>
+              <input id="tau-slider" type="range" min="0.01" max="0.35" step="0.005" value="0.14" />
+              <span id="unfold-pct" class="mono-val accent">0%</span>
             </div>
             <div class="mini-plot">
               <canvas id="takens-canvas"></canvas>
