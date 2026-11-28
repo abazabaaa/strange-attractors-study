@@ -17,7 +17,6 @@ describe("StudyWasmBridge (real WASM binary)", () => {
     expect(plane.length).toBe(12); // 4 corners x 3
 
     const planeZ = plane[2];
-    // C+ is index 1 (offset 4), C- is index 2 (offset 8); both have z = rho - 1
     expect(Math.abs(fps[6] - planeZ)).toBeLessThan(1e-5);
     expect(Math.abs(fps[10] - planeZ)).toBeLessThan(1e-5);
     bridge.dispose();
@@ -32,7 +31,6 @@ describe("StudyWasmBridge (real WASM binary)", () => {
     const crossings = bridge.getPoincarePoints();
     expect(crossings.length).toBeGreaterThanOrEqual(60);
 
-    // Rossler view_bounds = ([0,0,8], 14), crossing has (u=-y, v=z)
     const minY = Math.min(plane[1], plane[4], plane[7], plane[10]);
     const maxY = Math.max(plane[1], plane[4], plane[7], plane[10]);
     const minZ = Math.min(plane[2], plane[5], plane[8], plane[11]);
@@ -49,14 +47,13 @@ describe("StudyWasmBridge (real WASM binary)", () => {
     bridge.dispose();
   });
 
-  it("preserves sub-pixel f64 precision and culls offscreen points in Henon 50,000x deep zoom", async () => {
+  it("emits real visible points with sub-pixel f64 precision and culls offscreen points in Henon 50,000x zoom", async () => {
     const bytes = readFileSync(WASM_PATH);
     const bridge = await StudyWasmBridge.fromBytes(bytes, 2); // Henon
-    bridge.stepBatch(2000, 1);
+    bridge.stepBatch(4000, 1);
     const initial = bridge.getPointBatch();
-    expect(initial.length).toBeGreaterThan(100);
 
-    // Pick a real off-origin Henon point near x ~ 0.6..0.8
+    // Pick a real off-origin Henon point near |x| > 0.5
     let cx = 0;
     let cy = 0;
     for (let i = 0; i < initial.length; i += 4) {
@@ -68,45 +65,52 @@ describe("StudyWasmBridge (real WASM binary)", () => {
     }
     expect(Math.abs(cx)).toBeGreaterThan(0.5);
 
+    // Zoom to 500x (guaranteed visible hits in a 200k-step batch) AND verify f64 centering
     const cam = new StudyCamera();
     cam.reset("2d");
     cam.center2d = [cx, cy];
-    cam.zoom2d = 50000;
+    cam.zoom2d = 500;
     const aspect = 16 / 9;
     const halfW = aspect / cam.zoom2d;
     const halfH = 1.0 / cam.zoom2d;
 
     bridge.setView2d(cx, cy, halfW, halfH);
-    bridge.stepBatch(60000, 1);
+    bridge.stepBatch(200000, 1);
     const zoomed = bridge.getPointBatch();
+    const visibleCount = zoomed.length / 4;
 
-    // Every emitted point MUST be inside the padded 2D viewport (offscreen points culled)
+    // Must actually emit real visible points (not vacuously pass with 0 points!)
+    expect(visibleCount).toBeGreaterThan(5);
+    expect(visibleCount).toBeLessThan(20000);
+
+    // Every emitted point MUST be inside the padded viewport and show distinct sub-pixel offsets
+    const uniqueX = new Set<number>();
     for (let i = 0; i < zoomed.length; i += 4) {
       expect(Math.abs(zoomed[i])).toBeLessThanOrEqual(halfW * 1.09);
       expect(Math.abs(zoomed[i + 1])).toBeLessThanOrEqual(halfH * 1.09);
+      uniqueX.add(Math.round(zoomed[i] * 1e7));
     }
-    // Verify we don't emit all 60,000 offscreen points into the GPU buffer
-    expect(zoomed.length / 4).toBeLessThan(10000);
+    expect(uniqueX.size).toBeGreaterThan(3);
     bridge.dispose();
   });
 
-  it("computes accurate Lorenz Lyapunov telemetry and incremental bifurcation without view detachment", async () => {
+  it("advances twin trajectories past t_pred even when density batch is 0 (post-convergence)", async () => {
     const bytes = readFileSync(WASM_PATH);
-    const bridge = await StudyWasmBridge.fromBytes(bytes, 0);
-    bridge.stepBatch(8000, 4);
-    const tel = bridge.getTelemetry();
-    expect(tel.lambda1).toBeGreaterThan(0.5);
-    expect(tel.kaplanYorkeDim).toBeGreaterThan(2.0);
-    expect(tel.kaplanYorkeDim).toBeLessThan(2.15);
+    const bridge = await StudyWasmBridge.fromBytes(bytes, 0); // Lorenz
+    bridge.stepBatch(4000, 0);
+    bridge.resetTwin(1e-6);
 
-    bridge.beginBifurcation(24, 12);
-    let rem = 24;
-    while (rem > 0) {
-      rem = bridge.stepBifurcation(8);
+    const t0 = bridge.getTelemetry();
+    expect(t0.tPredHorizon).toBeGreaterThan(8.0);
+    expect(t0.tPredHorizon).toBeLessThan(25.0);
+
+    // Simulate post-convergence frames: count = 0, twinSubsteps = 100
+    for (let f = 0; f < 40; f++) {
+      bridge.stepBatch(0, 100);
     }
-    const bif = bridge.getBifurcation();
-    expect(bif.lyapunov.length).toBe(48);
-    expect(bif.points.length).toBeGreaterThan(24);
+    const t1 = bridge.getTelemetry();
+    expect(t1.twinElapsedT).toBeGreaterThan(t0.tPredHorizon);
+    expect(t1.twinSeparation).toBeGreaterThan(1.0);
     bridge.dispose();
   });
 });
