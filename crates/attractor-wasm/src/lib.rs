@@ -5,7 +5,7 @@
 use attractor_core::bifurcation::{compute_bifurcation_column, sweep_range, BifurcationSweep};
 use attractor_core::integrator::{is_escaped, step_state};
 use attractor_core::lyapunov::{LyapunovEstimator, TwinTracker};
-use attractor_core::poincare::{detect_crossing, section_bounds};
+use attractor_core::poincare::{detect_crossing, section_bounds, section_plane_corners};
 use attractor_core::systems::{AttractorConfig, AttractorKind};
 use attractor_core::takens::TakensEmbedder;
 
@@ -34,6 +34,12 @@ pub struct WasmStudyHandle {
     total_points: u64,
     telemetry: [f32; TELEMETRY_LEN],
     poincare_bounds: [f32; 4],
+    poincare_plane: [f32; 12],
+    view2d_cx: f64,
+    view2d_cy: f64,
+    view2d_half_w: f64,
+    view2d_half_h: f64,
+    view2d_active: bool,
 }
 
 impl WasmStudyHandle {
@@ -63,6 +69,12 @@ impl WasmStudyHandle {
             total_points: 0,
             telemetry: [0.0; TELEMETRY_LEN],
             poincare_bounds: [0.0; 4],
+            poincare_plane: [0.0; 12],
+            view2d_cx: 0.0,
+            view2d_cy: 0.0,
+            view2d_half_w: 2.0,
+            view2d_half_h: 2.0,
+            view2d_active: false,
         };
         h.rebuild_state();
         h
@@ -114,6 +126,40 @@ impl WasmStudyHandle {
         self.refresh_telemetry();
     }
 
+    /// Set 2D deep-zoom camera center and half-extents (in normalized space).
+    /// For Hénon, coordinates are recentered in f64 before packing to f32 and
+    /// offscreen points are culled so deep fractal zoom preserves full precision
+    /// and never exhausts the GPU accumulation budget on offscreen hits.
+    pub fn set_view_2d(&mut self, cx: f64, cy: f64, half_w: f64, half_h: f64) {
+        self.view2d_cx = cx;
+        self.view2d_cy = cy;
+        self.view2d_half_w = half_w.max(1e-7);
+        self.view2d_half_h = half_h.max(1e-7);
+        self.view2d_active = self.cfg.kind.is_discrete();
+        self.repack_fixed_points();
+        if self.cfg.kind.is_discrete() {
+            self.twin.set_view_offset_2d(cx, cy);
+        }
+    }
+
+    fn repack_fixed_points(&mut self) {
+        self.fixed_points.clear();
+        let [cx, cy] = if self.view2d_active && self.cfg.kind.is_discrete() {
+            [self.view2d_cx, self.view2d_cy]
+        } else {
+            [0.0, 0.0]
+        };
+        for fp in self.cfg.fixed_points() {
+            let n = self.cfg.normalize_f64(fp);
+            self.fixed_points.extend_from_slice(&[
+                (n[0] - cx) as f32,
+                (n[1] - cy) as f32,
+                n[2] as f32,
+                1.0,
+            ]);
+        }
+    }
+
     fn rebuild_state(&mut self) {
         self.escaped = false;
         self.total_points = 0;
@@ -155,19 +201,25 @@ impl WasmStudyHandle {
             self.walkers[0] = s0;
         }
 
-        self.fixed_points.clear();
-        for fp in self.cfg.fixed_points() {
-            let n = self.cfg.normalize(fp);
-            self.fixed_points.extend_from_slice(&[n[0], n[1], n[2], 1.0]);
-        }
+        self.view2d_active = self.cfg.kind.is_discrete() && self.view2d_active;
+        self.repack_fixed_points();
 
         let b = section_bounds(&self.cfg);
         self.poincare_bounds = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
+        let corners = section_plane_corners(&self.cfg);
+        for (i, c) in corners.iter().enumerate() {
+            self.poincare_plane[i * 3] = c[0];
+            self.poincare_plane[i * 3 + 1] = c[1];
+            self.poincare_plane[i * 3 + 2] = c[2];
+        }
 
         self.lyap = LyapunovEstimator::new(self.cfg);
         self.lyap
             .advance(if self.cfg.kind.is_discrete() { 2000 } else { 4000 });
         self.twin = TwinTracker::new(self.cfg, self.twin.eps0, 1024, 1024);
+        if self.view2d_active && self.cfg.kind.is_discrete() {
+            self.twin.set_view_offset_2d(self.view2d_cx, self.view2d_cy);
+        }
 
         self.refresh_telemetry();
     }
@@ -191,10 +243,20 @@ impl WasmStudyHandle {
                     self.escaped = true;
                     break;
                 }
-                let norm = self.cfg.normalize(s);
                 let metric = self.cfg.point_metric(s);
-                self.point_batch
-                    .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
+                if self.view2d_active && self.cfg.kind.is_discrete() {
+                    let n = self.cfg.normalize_f64(s);
+                    let dx = n[0] - self.view2d_cx;
+                    let dy = n[1] - self.view2d_cy;
+                    if dx.abs() <= self.view2d_half_w * 1.08 && dy.abs() <= self.view2d_half_h * 1.08 {
+                        self.point_batch
+                            .extend_from_slice(&[dx as f32, dy as f32, 0.0, metric]);
+                    }
+                } else {
+                    let norm = self.cfg.normalize(s);
+                    self.point_batch
+                        .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
+                }
                 generated += 1;
 
                 if w < 2 {
@@ -524,6 +586,24 @@ pub unsafe extern "C" fn study_bifurc_bounds(ptr: *const WasmStudyHandle, idx: u
             _ => b.val_max,
         })
         .unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_set_view_2d(
+    ptr: *mut WasmStudyHandle,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.set_view_2d(cx, cy, half_w, half_h);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_poincare_plane_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.poincare_plane.as_ptr()).unwrap_or(core::ptr::null())
 }
 
 #[no_mangle]

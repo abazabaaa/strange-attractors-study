@@ -12,7 +12,7 @@ export class StudyCamera {
   distance = 2.85;
   target: [number, number, number] = [0, 0, 0];
   fovY = (44 * Math.PI) / 180;
-  // 2D deep fractal pan/zoom state (normalized coordinates)
+  // 2D deep fractal pan/zoom state (normalized coordinates in f64)
   center2d: [number, number] = [0, 0];
   zoom2d = 1.0;
 
@@ -58,24 +58,28 @@ export class StudyCamera {
     if (this.mode === "3d") {
       this.distance = Math.max(0.15, Math.min(16.0, this.distance * factor));
     } else {
-      // Zoom smoothly toward cursor position in 2D fractal space!
-      const worldX = this.center2d[0] + (ndcX * aspect) / this.zoom2d;
+      // Zoom smoothly toward cursor position in 2D fractal space in full f64
+      const safeAspect = Math.max(aspect, 0.1);
+      const worldX = this.center2d[0] + (ndcX * safeAspect) / this.zoom2d;
       const worldY = this.center2d[1] + ndcY / this.zoom2d;
       this.zoom2d = Math.max(0.25, Math.min(50000.0, this.zoom2d / factor));
-      this.center2d[0] = worldX - (ndcX * aspect) / this.zoom2d;
+      this.center2d[0] = worldX - (ndcX * safeAspect) / this.zoom2d;
       this.center2d[1] = worldY - ndcY / this.zoom2d;
     }
   }
 
-  /** Build column-major 4x4 MVP matrix for WebGPU (depth in [0, 1]). */
-  buildMatrix(aspect: number): Float32Array {
+  /**
+   * Build column-major 4x4 MVP matrix for WebGPU (depth in [0, 1]).
+   * When `centered2d` is true in 2D mode, translation is omitted because WASM
+   * already subtracted `center2d` in f64 before packing f32 offsets.
+   */
+  buildMatrix(aspect: number, centered2d = false): Float32Array {
     const safeAspect = Math.max(aspect, 0.1);
     if (this.mode === "2d") {
       const sx = this.zoom2d / safeAspect;
       const sy = this.zoom2d;
-      const tx = -this.center2d[0] * sx;
-      const ty = -this.center2d[1] * sy;
-      // Column-major ortho matrix mapping z=0 -> ndc.z = 0.5
+      const tx = centered2d ? 0 : -this.center2d[0] * sx;
+      const ty = centered2d ? 0 : -this.center2d[1] * sy;
       return new Float32Array([
         sx, 0, 0, 0,
         0, sy, 0, 0,
@@ -98,6 +102,31 @@ export class StudyCamera {
     return mulMat4(proj, view);
   }
 
+  /** Pure 3D rotation basis (right, up) for screen-space orientation triad independent of distance. */
+  rotationBasis(): { right: [number, number, number]; up: [number, number, number] } {
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    // forward = normalize(target - eye) = (-cp*sy, -cp*cy, -sp)
+    const fx = -cp * sy;
+    const fy = -cp * cy;
+    const fz = -sp;
+    // right = normalize(f x (0,0,1)) = (fy, -fx, 0) / hypot
+    const rl = Math.hypot(fy, -fx) || 1;
+    const rx = fy / rl;
+    const ry = -fx / rl;
+    const rz = 0;
+    // up = r x f
+    const ux = ry * fz - rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy - ry * fx;
+    return {
+      right: [rx, ry, rz],
+      up: [ux, uy, uz],
+    };
+  }
+
   /** Project a 3D normalized world point into pixel coordinates (returns null if behind camera). */
   projectToScreen(
     p: [number, number, number],
@@ -114,6 +143,64 @@ export class StudyCamera {
     const ndcY = y / w;
     return [(ndcX * 0.5 + 0.5) * width, (0.5 - ndcY * 0.5) * height];
   }
+
+  /**
+   * Clip a 3D convex polygon in homogeneous clip space against WebGPU depth planes
+   * (z >= 0 and z <= w, w > 1e-5) so zooming inside the attractor never makes
+   * the Poincare section plane disappear when a single corner passes behind the camera.
+   */
+  clipPolygonToScreen(
+    corners: [number, number, number][],
+    mvp: Float32Array,
+    width: number,
+    height: number
+  ): [number, number][] {
+    let poly: [number, number, number, number][] = corners.map((p) => [
+      mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12],
+      mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13],
+      mvp[2] * p[0] + mvp[6] * p[1] + mvp[10] * p[2] + mvp[14],
+      mvp[3] * p[0] + mvp[7] * p[1] + mvp[11] * p[2] + mvp[15],
+    ]);
+
+    // Clip against near plane (z >= 0), far plane (w - z >= 0), and positive w (w >= 1e-5)
+    poly = clipHalfSpace(poly, (v) => v[2]);
+    poly = clipHalfSpace(poly, (v) => v[3] - v[2]);
+    poly = clipHalfSpace(poly, (v) => v[3] - 1e-5);
+
+    if (poly.length < 3) return [];
+    return poly.map(([x, y, , w]) => [(x / w * 0.5 + 0.5) * width, (0.5 - y / w * 0.5) * height]);
+  }
+}
+
+function clipHalfSpace(
+  poly: [number, number, number, number][],
+  evalDist: (v: [number, number, number, number]) => number
+): [number, number, number, number][] {
+  if (poly.length === 0) return [];
+  const out: [number, number, number, number][] = [];
+  let prev = poly[poly.length - 1];
+  let prevD = evalDist(prev);
+  for (const curr of poly) {
+    const currD = evalDist(curr);
+    const prevIn = prevD >= 0;
+    const currIn = currD >= 0;
+    if (prevIn !== currIn) {
+      const denom = prevD - currD;
+      const t = Math.abs(denom) > 1e-12 ? prevD / denom : 0;
+      out.push([
+        prev[0] + t * (curr[0] - prev[0]),
+        prev[1] + t * (curr[1] - prev[1]),
+        prev[2] + t * (curr[2] - prev[2]),
+        prev[3] + t * (curr[3] - prev[3]),
+      ]);
+    }
+    if (currIn) {
+      out.push(curr);
+    }
+    prev = curr;
+    prevD = currD;
+  }
+  return out;
 }
 
 function lookAtZUp(eye: [number, number, number], target: [number, number, number]): Float32Array {
@@ -125,16 +212,14 @@ function lookAtZUp(eye: [number, number, number], target: [number, number, numbe
   fy /= fl;
   fz /= fl;
 
-  // right = normalize(f x up_z)
-  let rx = fy * 1 - fz * 0;
-  let ry = fz * 0 - fx * 1;
-  let rz = fx * 0 - fy * 0;
+  let rx = fy;
+  let ry = -fx;
+  let rz = 0;
   const rl = Math.hypot(rx, ry, rz) || 1;
   rx /= rl;
   ry /= rl;
   rz /= rl;
 
-  // true up = r x f
   const ux = ry * fz - rz * fy;
   const uy = rz * fx - rx * fz;
   const uz = rx * fy - ry * fx;

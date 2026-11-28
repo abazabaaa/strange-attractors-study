@@ -1,8 +1,9 @@
 // High-DPI 2D vector overlay aligned to the exact WebGPU MVP matrix:
-// - Sensitive dependence twin trajectories A (cyan) & B (coral) with glowing heads
+// - Sensitive dependence twin trajectories A (cyan) & B (coral) — connected curves
+//   for continuous flows (Lorenz/Rossler), discrete fading markers for Henon map
 // - Unstable fixed points (O, C+, C- for Lorenz; F-, F+ for Rossler; H+, H- for Henon)
-// - 3D Poincare section plane wireframe (z = rho - 1 for Lorenz; x = 0, y < 0 for Rossler)
-// - Orientation axis triad (switches labels between x/y/z and x(t)/x(t-tau)/x(t-2tau))
+// - 3D Poincare section plane clipped in homogeneous coordinates using Rust-exported corners
+// - Orientation axis triad derived purely from camera rotation (never clips at close zoom)
 
 import { StudyCamera } from "./camera";
 import { AttractorKind } from "./wasmBridge";
@@ -19,6 +20,7 @@ export interface OverlayState {
   twinB: Float32Array;
   twinCount: number;
   fixedPoints: Float32Array;
+  poincarePlane: Float32Array;
   params: [number, number, number];
 }
 
@@ -61,8 +63,13 @@ export class OverlayRenderer {
 
     const { mvp, camera, kind } = state;
 
-    if (state.showPoincarePlane && !state.takensMode && kind !== 2) {
-      this.drawPoincarePlane(kind, state.params, mvp, camera);
+    if (
+      state.showPoincarePlane &&
+      !state.takensMode &&
+      kind !== 2 &&
+      state.poincarePlane.length >= 12
+    ) {
+      this.drawPoincarePlane(kind, state.params, state.poincarePlane, mvp, camera);
     }
 
     if (state.showFixedPoints && !state.takensMode && state.fixedPoints.length >= 4) {
@@ -70,8 +77,14 @@ export class OverlayRenderer {
     }
 
     if (state.showTwins && !state.takensMode && state.twinCount > 1) {
-      this.drawTwinTrail(state.twinA, state.twinCount, "#38e8ff", "#d4fbff", mvp, camera);
-      this.drawTwinTrail(state.twinB, state.twinCount, "#ff5c7c", "#ffd6de", mvp, camera);
+      if (kind === 2) {
+        // Discrete map: draw fading iterate markers (never misleading chords across empty space)
+        this.drawDiscreteTwinMarkers(state.twinA, state.twinCount, "#38e8ff", "#d4fbff", mvp, camera);
+        this.drawDiscreteTwinMarkers(state.twinB, state.twinCount, "#ff5c7c", "#ffd6de", mvp, camera);
+      } else {
+        this.drawTwinTrail(state.twinA, state.twinCount, "#38e8ff", "#d4fbff", mvp, camera);
+        this.drawTwinTrail(state.twinB, state.twinCount, "#ff5c7c", "#ffd6de", mvp, camera);
+      }
     }
 
     this.drawAxisTriad(camera, state.takensMode, kind === 2 && !state.takensMode);
@@ -80,56 +93,50 @@ export class OverlayRenderer {
   private drawPoincarePlane(
     kind: AttractorKind,
     params: [number, number, number],
+    plane: Float32Array,
     mvp: Float32Array,
     camera: StudyCamera
   ): void {
     const ctx = this.ctx;
-    let corners: [number, number, number][];
-    let label: string;
-    if (kind === 0) {
-      // Lorenz: z = rho - 1 normalized via (z - 25) / 22
-      const zNorm = (params[1] - 1.0 - 25.0) / 22.0;
-      const r = 1.1;
-      corners = [
-        [-r, -r, zNorm],
-        [r, -r, zNorm],
-        [r, r, zNorm],
-        [-r, r, zNorm],
-      ];
-      label = `Poincaré Σ: z = ρ − 1 (${(params[1] - 1).toFixed(1)})`;
-    } else {
-      // Rossler: x = 0, y < 0 (normalized x = 0, y in [-1.15, 0], z in [-0.35, 1.05])
-      corners = [
-        [0, 0, -0.35],
-        [0, -1.15, -0.35],
-        [0, -1.15, 1.05],
-        [0, 0, 1.05],
-      ];
-      label = "Poincaré Σ: x = 0, y < 0, dx/dt > 0";
-    }
+    const corners: [number, number, number][] = [
+      [plane[0], plane[1], plane[2]],
+      [plane[3], plane[4], plane[5]],
+      [plane[6], plane[7], plane[8]],
+      [plane[9], plane[10], plane[11]],
+    ];
+    const clipped = camera.clipPolygonToScreen(corners, mvp, this.cssW, this.cssH);
+    if (clipped.length < 3) return;
 
-    const pts = corners.map((c) => camera.projectToScreen(c, mvp, this.cssW, this.cssH));
-    if (pts.some((p) => p === null)) return;
-    const valid = pts as [number, number][];
+    const label =
+      kind === 0
+        ? `Poincaré Σ: z = ρ − 1 (${(params[1] - 1).toFixed(1)})`
+        : "Poincaré Σ: x = 0, y < 0, dx/dt > 0";
 
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(valid[0][0], valid[0][1]);
-    for (let i = 1; i < valid.length; i++) {
-      ctx.lineTo(valid[i][0], valid[i][1]);
+    ctx.moveTo(clipped[0][0], clipped[0][1]);
+    for (let i = 1; i < clipped.length; i++) {
+      ctx.lineTo(clipped[i][0], clipped[i][1]);
     }
     ctx.closePath();
     ctx.fillStyle = "rgba(88, 196, 255, 0.08)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(125, 211, 252, 0.55)";
+    ctx.strokeStyle = "rgba(125, 211, 252, 0.58)";
     ctx.lineWidth = 1.25;
     ctx.setLineDash([5, 4]);
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Anchor label to a visible corner inside viewport
+    const anchor = clipped.reduce(
+      (best, p) => (p[0] > best[0] ? p : best),
+      clipped[0]
+    );
+    const lx = Math.max(12, Math.min(this.cssW - 220, anchor[0] + 6));
+    const ly = Math.max(20, Math.min(this.cssH - 16, anchor[1] - 6));
     ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "rgba(186, 230, 253, 0.88)";
-    ctx.fillText(label, valid[2][0] + 6, valid[2][1] - 6);
+    ctx.fillStyle = "rgba(186, 230, 253, 0.9)";
+    ctx.fillText(label, lx, ly);
     ctx.restore();
   }
 
@@ -153,6 +160,8 @@ export class OverlayRenderer {
       const screen = camera.projectToScreen(p, mvp, this.cssW, this.cssH);
       if (!screen) continue;
       const [sx, sy] = screen;
+      if (sx < -20 || sx > this.cssW + 20 || sy < -20 || sy > this.cssH + 20) continue;
+
       ctx.beginPath();
       ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(255, 224, 130, 0.25)";
@@ -161,7 +170,6 @@ export class OverlayRenderer {
       ctx.strokeStyle = "#ffd56b";
       ctx.stroke();
 
-      // Crosshair tick
       ctx.beginPath();
       ctx.moveTo(sx - 7, sy);
       ctx.lineTo(sx + 7, sy);
@@ -178,6 +186,57 @@ export class OverlayRenderer {
     ctx.restore();
   }
 
+  private drawDiscreteTwinMarkers(
+    trail: Float32Array,
+    count: number,
+    strokeColor: string,
+    headColor: string,
+    mvp: Float32Array,
+    camera: StudyCamera
+  ): void {
+    const ctx = this.ctx;
+    ctx.save();
+    const tailLen = Math.min(count, 40);
+    const start = count - tailLen;
+    for (let i = start; i < count; i++) {
+      const pt = camera.projectToScreen(
+        [trail[i * 4], trail[i * 4 + 1], trail[i * 4 + 2]],
+        mvp,
+        this.cssW,
+        this.cssH
+      );
+      if (!pt) continue;
+      const t = (i - start + 1) / tailLen;
+      ctx.globalAlpha = 0.14 + 0.72 * t * t;
+      ctx.beginPath();
+      ctx.arc(pt[0], pt[1], 1.6 + 2.0 * t, 0, Math.PI * 2);
+      ctx.fillStyle = strokeColor;
+      ctx.fill();
+    }
+
+    const last = count - 1;
+    const head = camera.projectToScreen(
+      [trail[last * 4], trail[last * 4 + 1], trail[last * 4 + 2]],
+      mvp,
+      this.cssW,
+      this.cssH
+    );
+    if (head) {
+      ctx.globalAlpha = 0.35;
+      ctx.beginPath();
+      ctx.arc(head[0], head[1], 9, 0, Math.PI * 2);
+      ctx.fillStyle = strokeColor;
+      ctx.fill();
+
+      ctx.globalAlpha = 1.0;
+      ctx.beginPath();
+      ctx.arc(head[0], head[1], 3.8, 0, Math.PI * 2);
+      ctx.fillStyle = headColor;
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   private drawTwinTrail(
     trail: Float32Array,
     count: number,
@@ -188,7 +247,6 @@ export class OverlayRenderer {
   ): void {
     const ctx = this.ctx;
     ctx.save();
-    // Draw trail in 4 fading segments for smooth comet-like readability
     const segments = 4;
     const segLen = Math.max(1, Math.floor(count / segments));
     for (let s = 0; s < segments; s++) {
@@ -221,7 +279,6 @@ export class OverlayRenderer {
       ctx.stroke();
     }
 
-    // Glowing head marker at latest point
     const last = count - 1;
     const head = camera.projectToScreen(
       [trail[last * 4], trail[last * 4 + 1], trail[last * 4 + 2]],
@@ -275,26 +332,19 @@ export class OverlayRenderer {
       return;
     }
 
-    // Project unit basis vectors through current rotation only
-    const mvp = camera.buildMatrix(1.0);
-    const origin = camera.projectToScreen([0, 0, 0], mvp, 200, 200);
-    if (!origin) {
-      ctx.restore();
-      return;
-    }
-    const basis: [number, number, number][] = [
-      [0.35, 0, 0],
-      [0, 0.35, 0],
-      [0, 0, 0.35],
+    // Pure camera rotation basis — never clips or drops axes at any zoom distance
+    const { right, up } = camera.rotationBasis();
+    const worldAxes: [number, number, number][] = [
+      [1, 0, 0],
+      [0, 1, 0],
+      [0, 0, 1],
     ];
     for (let i = 0; i < 3; i++) {
-      const tip = camera.projectToScreen(basis[i], mvp, 200, 200);
-      if (!tip) continue;
-      let dx = tip[0] - origin[0];
-      let dy = tip[1] - origin[1];
-      const d = Math.hypot(dx, dy) || 1;
-      dx = (dx / d) * len;
-      dy = (dy / d) * len;
+      const a = worldAxes[i];
+      const sx = a[0] * right[0] + a[1] * right[1] + a[2] * right[2];
+      const sy = -(a[0] * up[0] + a[1] * up[1] + a[2] * up[2]);
+      const dx = sx * len;
+      const dy = sy * len;
 
       ctx.beginPath();
       ctx.moveTo(ox, oy);

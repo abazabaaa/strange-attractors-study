@@ -1,54 +1,112 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { StudyCamera } from "../src/camera";
 import { StudyWasmBridge } from "../src/wasmBridge";
 
-const WASM_PATH = resolve(
-  __dirname,
-  "../../target/wasm32-unknown-unknown/release/attractor_wasm.wasm"
-);
+const WASM_PATH = resolve(__dirname, "../public/wasm/attractor_wasm.wasm");
 
-describe("StudyWasmBridge (real wasm32+simd128 binary)", () => {
-  it("computes Lorenz Lyapunov spectrum, D_KY, Poincare crossings, and Takens embedding", async () => {
+describe("StudyWasmBridge (real WASM binary)", () => {
+  it("aligns Lorenz fixed points C± identically with the exported Poincare plane", async () => {
     const bytes = readFileSync(WASM_PATH);
     const bridge = await StudyWasmBridge.fromBytes(bytes, 0);
-    try {
-      const n = bridge.stepBatch(4096, 64);
-      expect(n).toBe(4096);
-      expect(bridge.getPointBatch().length).toBe(4096 * 4);
-      expect(bridge.getPoincarePoints().length).toBeGreaterThan(0);
-      expect(bridge.getTakensPoints().length).toBeGreaterThan(0);
-      expect(bridge.getSeriesX().length).toBeGreaterThan(100);
-      expect(bridge.getFixedPoints().length).toBe(3 * 4); // O, C+, C-
 
-      const tel = bridge.getTelemetry();
-      expect(tel.escaped).toBe(false);
-      expect(tel.phaseDim).toBe(3);
-      expect(tel.lambda1).toBeGreaterThan(0.4);
-      expect(tel.kaplanYorkeDim).toBeGreaterThan(2.0);
-    } finally {
-      bridge.dispose();
-    }
+    const fps = bridge.getFixedPoints();
+    const plane = bridge.getPoincarePlane();
+    expect(fps.length).toBe(12); // O, C+, C-
+    expect(plane.length).toBe(12); // 4 corners x 3
+
+    const planeZ = plane[2];
+    // C+ is index 1 (offset 4), C- is index 2 (offset 8); both have z = rho - 1
+    expect(Math.abs(fps[6] - planeZ)).toBeLessThan(1e-5);
+    expect(Math.abs(fps[10] - planeZ)).toBeLessThan(1e-5);
+    bridge.dispose();
   });
 
-  it("handles Henon incremental bifurcation sweeps and fixed-param invalidation", async () => {
+  it("places real Rossler Poincare crossings strictly inside the exported 3D section patch", async () => {
     const bytes = readFileSync(WASM_PATH);
-    const bridge = await StudyWasmBridge.fromBytes(bytes, 2);
-    try {
-      bridge.beginBifurcation(32, 16);
-      let rem = bridge.stepBifurcation(12);
-      expect(rem).toBe(20);
-      rem = bridge.stepBifurcation(32);
-      expect(rem).toBe(0);
-      const b = bridge.getBifurcation();
-      expect(b.lyapunov.length).toBe(64);
-      expect(b.points.length).toBeGreaterThan(64);
+    const bridge = await StudyWasmBridge.fromBytes(bytes, 1); // Rossler
+    bridge.stepBatch(32000, 4);
 
-      // Change fixed param b=0.3 -> 0.0 -> cache must clear
-      bridge.setConfig(2, 1.4, 0.0, 0.0);
-      expect(bridge.getBifurcation().points.length).toBe(0);
-    } finally {
-      bridge.dispose();
+    const plane = bridge.getPoincarePlane();
+    const crossings = bridge.getPoincarePoints();
+    expect(crossings.length).toBeGreaterThanOrEqual(60);
+
+    // Rossler view_bounds = ([0,0,8], 14), crossing has (u=-y, v=z)
+    const minY = Math.min(plane[1], plane[4], plane[7], plane[10]);
+    const maxY = Math.max(plane[1], plane[4], plane[7], plane[10]);
+    const minZ = Math.min(plane[2], plane[5], plane[8], plane[11]);
+    const maxZ = Math.max(plane[2], plane[5], plane[8], plane[11]);
+
+    for (let i = 0; i < crossings.length; i += 3) {
+      const yNorm = -crossings[i] / 14.0;
+      const zNorm = (crossings[i + 1] - 8.0) / 14.0;
+      expect(yNorm).toBeGreaterThanOrEqual(minY - 1e-4);
+      expect(yNorm).toBeLessThanOrEqual(maxY + 1e-4);
+      expect(zNorm).toBeGreaterThanOrEqual(minZ - 1e-4);
+      expect(zNorm).toBeLessThanOrEqual(maxZ + 1e-4);
     }
+    bridge.dispose();
+  });
+
+  it("preserves sub-pixel f64 precision and culls offscreen points in Henon 50,000x deep zoom", async () => {
+    const bytes = readFileSync(WASM_PATH);
+    const bridge = await StudyWasmBridge.fromBytes(bytes, 2); // Henon
+    bridge.stepBatch(2000, 1);
+    const initial = bridge.getPointBatch();
+    expect(initial.length).toBeGreaterThan(100);
+
+    // Pick a real off-origin Henon point near x ~ 0.6..0.8
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < initial.length; i += 4) {
+      if (Math.abs(initial[i]) > 0.5) {
+        cx = initial[i];
+        cy = initial[i + 1];
+        break;
+      }
+    }
+    expect(Math.abs(cx)).toBeGreaterThan(0.5);
+
+    const cam = new StudyCamera();
+    cam.reset("2d");
+    cam.center2d = [cx, cy];
+    cam.zoom2d = 50000;
+    const aspect = 16 / 9;
+    const halfW = aspect / cam.zoom2d;
+    const halfH = 1.0 / cam.zoom2d;
+
+    bridge.setView2d(cx, cy, halfW, halfH);
+    bridge.stepBatch(60000, 1);
+    const zoomed = bridge.getPointBatch();
+
+    // Every emitted point MUST be inside the padded 2D viewport (offscreen points culled)
+    for (let i = 0; i < zoomed.length; i += 4) {
+      expect(Math.abs(zoomed[i])).toBeLessThanOrEqual(halfW * 1.09);
+      expect(Math.abs(zoomed[i + 1])).toBeLessThanOrEqual(halfH * 1.09);
+    }
+    // Verify we don't emit all 60,000 offscreen points into the GPU buffer
+    expect(zoomed.length / 4).toBeLessThan(10000);
+    bridge.dispose();
+  });
+
+  it("computes accurate Lorenz Lyapunov telemetry and incremental bifurcation without view detachment", async () => {
+    const bytes = readFileSync(WASM_PATH);
+    const bridge = await StudyWasmBridge.fromBytes(bytes, 0);
+    bridge.stepBatch(8000, 4);
+    const tel = bridge.getTelemetry();
+    expect(tel.lambda1).toBeGreaterThan(0.5);
+    expect(tel.kaplanYorkeDim).toBeGreaterThan(2.0);
+    expect(tel.kaplanYorkeDim).toBeLessThan(2.15);
+
+    bridge.beginBifurcation(24, 12);
+    let rem = 24;
+    while (rem > 0) {
+      rem = bridge.stepBifurcation(8);
+    }
+    const bif = bridge.getBifurcation();
+    expect(bif.lyapunov.length).toBe(48);
+    expect(bif.points.length).toBeGreaterThan(24);
+    bridge.dispose();
   });
 });

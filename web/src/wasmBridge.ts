@@ -35,6 +35,7 @@ interface WasmExports extends WebAssembly.Exports {
   study_set_config(ptr: number, kind: number, p1: number, p2: number, p3: number): void;
   study_set_takens_tau(ptr: number, tau: number): void;
   study_reset_twin(ptr: number, eps0: number): void;
+  study_set_view_2d(ptr: number, cx: number, cy: number, halfW: number, halfH: number): void;
   study_step_batch(ptr: number, count: number, twinSubsteps: number): number;
   study_bifurc_begin(ptr: number, cols: number, samplesPerCol: number): void;
   study_bifurc_step(ptr: number, maxCols: number): number;
@@ -44,6 +45,7 @@ interface WasmExports extends WebAssembly.Exports {
   study_poincare_ptr(ptr: number): number;
   study_poincare_count(ptr: number): number;
   study_poincare_bounds_ptr(ptr: number): number;
+  study_poincare_plane_ptr(ptr: number): number;
   study_takens_ptr(ptr: number): number;
   study_takens_count(ptr: number): number;
   study_series_ptr(ptr: number): number;
@@ -105,6 +107,10 @@ export class StudyWasmBridge {
     this.ex.study_reset_twin(this.ptr, eps0);
   }
 
+  setView2d(cx: number, cy: number, halfW: number, halfH: number): void {
+    this.ex.study_set_view_2d(this.ptr, cx, cy, halfW, halfH);
+  }
+
   stepBatch(count: number, twinSubsteps: number): number {
     return this.ex.study_step_batch(this.ptr, count, twinSubsteps);
   }
@@ -142,6 +148,11 @@ export class StudyWasmBridge {
     const ptr = this.ex.study_poincare_bounds_ptr(this.ptr);
     const v = this.f32View(ptr, 4);
     return [v[0], v[1], v[2], v[3]];
+  }
+
+  getPoincarePlane(): Float32Array {
+    const ptr = this.ex.study_poincare_plane_ptr(this.ptr);
+    return this.f32View(ptr, 12);
   }
 
   getTakensPoints(): Float32Array {

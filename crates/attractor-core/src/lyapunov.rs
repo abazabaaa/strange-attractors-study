@@ -264,6 +264,9 @@ pub struct TwinTracker {
     pub state_a: [f64; 3],
     pub state_b: [f64; 3],
     pub elapsed_t: f64,
+    pub trail_a_f64: Vec<[f64; 3]>,
+    pub trail_b_f64: Vec<[f64; 3]>,
+    pub view_offset_2d: [f64; 2],
     pub trail_a: Vec<f32>,            // packed [x, y, z, age_or_metric]
     pub trail_b: Vec<f32>,
     pub divergence_history: Vec<f32>, // packed [t, log10_dist]
@@ -281,6 +284,9 @@ impl TwinTracker {
             state_a: cfg.initial_state(),
             state_b: cfg.initial_state(),
             elapsed_t: 0.0,
+            trail_a_f64: Vec::with_capacity(max_trail),
+            trail_b_f64: Vec::with_capacity(max_trail),
+            view_offset_2d: [0.0, 0.0],
             trail_a: Vec::with_capacity(max_trail * 4),
             trail_b: Vec::with_capacity(max_trail * 4),
             divergence_history: Vec::with_capacity(max_history * 2),
@@ -290,6 +296,31 @@ impl TwinTracker {
         };
         tracker.reset_from_warmup();
         tracker
+    }
+
+    pub fn set_view_offset_2d(&mut self, cx: f64, cy: f64) {
+        self.view_offset_2d = [cx, cy];
+        self.repack_trails();
+    }
+
+    fn repack_trails(&mut self) {
+        let [cx, cy] = if self.cfg.kind.is_discrete() {
+            self.view_offset_2d
+        } else {
+            [0.0, 0.0]
+        };
+        self.trail_a.clear();
+        self.trail_b.clear();
+        for s in &self.trail_a_f64 {
+            let n = self.cfg.normalize_f64(*s);
+            self.trail_a
+                .extend_from_slice(&[(n[0] - cx) as f32, (n[1] - cy) as f32, n[2] as f32, 0.0]);
+        }
+        for s in &self.trail_b_f64 {
+            let n = self.cfg.normalize_f64(*s);
+            self.trail_b
+                .extend_from_slice(&[(n[0] - cx) as f32, (n[1] - cy) as f32, n[2] as f32, 1.0]);
+        }
     }
 
     /// Warm up onto the attractor, then place twin B at exact offset `eps0` along x.
@@ -311,6 +342,8 @@ impl TwinTracker {
         self.state_a = base_state;
         self.state_b = [base_state[0] + self.eps0, base_state[1], base_state[2]];
         self.elapsed_t = 0.0;
+        self.trail_a_f64.clear();
+        self.trail_b_f64.clear();
         self.trail_a.clear();
         self.trail_b.clear();
         self.divergence_history.clear();
@@ -327,10 +360,27 @@ impl TwinTracker {
 
     #[inline]
     fn push_sample_raw(&mut self) {
-        let na = self.cfg.normalize(self.state_a);
-        let nb = self.cfg.normalize(self.state_b);
-        self.trail_a.extend_from_slice(&[na[0], na[1], na[2], 0.0]);
-        self.trail_b.extend_from_slice(&[nb[0], nb[1], nb[2], 1.0]);
+        let [cx, cy] = if self.cfg.kind.is_discrete() {
+            self.view_offset_2d
+        } else {
+            [0.0, 0.0]
+        };
+        self.trail_a_f64.push(self.state_a);
+        self.trail_b_f64.push(self.state_b);
+        let na = self.cfg.normalize_f64(self.state_a);
+        let nb = self.cfg.normalize_f64(self.state_b);
+        self.trail_a.extend_from_slice(&[
+            (na[0] - cx) as f32,
+            (na[1] - cy) as f32,
+            na[2] as f32,
+            0.0,
+        ]);
+        self.trail_b.extend_from_slice(&[
+            (nb[0] - cx) as f32,
+            (nb[1] - cy) as f32,
+            nb[2] as f32,
+            1.0,
+        ]);
 
         let dist = self.separation().max(1e-16);
         self.divergence_history
@@ -338,6 +388,11 @@ impl TwinTracker {
     }
 
     fn compact(&mut self) {
+        if self.trail_a_f64.len() > self.max_trail {
+            let excess = self.trail_a_f64.len() - self.max_trail;
+            self.trail_a_f64.drain(0..excess);
+            self.trail_b_f64.drain(0..excess);
+        }
         let max_trail_f = self.max_trail * 4;
         if self.trail_a.len() > max_trail_f {
             let excess = self.trail_a.len() - max_trail_f;

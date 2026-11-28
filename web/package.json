@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "sync-wasm": "mkdir -p public/wasm && cp ../target/wasm32-unknown-unknown/release/attractor_wasm.wasm public/wasm/attractor_wasm.wasm",
+    "sync-wasm": "cargo build --manifest-path ../Cargo.toml -p attractor-wasm --target wasm32-unknown-unknown --release && mkdir -p public/wasm && cp ../target/wasm32-unknown-unknown/release/attractor_wasm.wasm public/wasm/attractor_wasm.wasm",
     "dev": "pnpm run sync-wasm && vite",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "pnpm run sync-wasm && vitest run",
     "build": "pnpm run sync-wasm && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
