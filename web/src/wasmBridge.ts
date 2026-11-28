@@ -18,6 +18,17 @@ export interface TelemetrySnapshot {
   lyapTime: number;
   eps0: number;
   isStationary: boolean;
+  detectedPeriod: number;
+  takensUnfoldScore: number;
+}
+
+export interface HeroSpark {
+  normX: number;
+  normY: number;
+  normZ: number;
+  u: number;
+  v: number;
+  seq: number;
 }
 
 export interface BifurcationData {
@@ -63,6 +74,9 @@ interface WasmExports extends WebAssembly.Exports {
   study_bifurc_lyap_ptr(ptr: number): number;
   study_bifurc_lyap_count(ptr: number): number;
   study_bifurc_bounds(ptr: number, idx: number): number;
+  study_hero_trail_ptr(ptr: number): number;
+  study_hero_trail_count(ptr: number): number;
+  study_hero_spark_ptr(ptr: number): number;
   study_telemetry_ptr(ptr: number): number;
 }
 
@@ -200,8 +214,26 @@ export class StudyWasmBridge {
     };
   }
 
+  getHeroTrail(): { points: Float32Array; count: number } {
+    const count = this.ex.study_hero_trail_count(this.ptr);
+    const ptr = this.ex.study_hero_trail_ptr(this.ptr);
+    return { points: this.f32View(ptr, count * 4), count };
+  }
+
+  getHeroSpark(): HeroSpark {
+    const v = this.f32View(this.ex.study_hero_spark_ptr(this.ptr), 6);
+    return {
+      normX: v[0] ?? 0,
+      normY: v[1] ?? 0,
+      normZ: v[2] ?? 0,
+      u: v[3] ?? 0,
+      v: v[4] ?? 0,
+      seq: Math.round(v[5] ?? 0),
+    };
+  }
+
   getTelemetry(): TelemetrySnapshot {
-    const v = this.f32View(this.ex.study_telemetry_ptr(this.ptr), 13);
+    const v = this.f32View(this.ex.study_telemetry_ptr(this.ptr), 15);
     return {
       lambda1: v[0],
       lambda2: v[1],
@@ -216,6 +248,8 @@ export class StudyWasmBridge {
       lyapTime: v[10],
       eps0: v[11],
       isStationary: v[12] > 0.5,
+      detectedPeriod: Math.round(v[13]),
+      takensUnfoldScore: v[14],
     };
   }
 }

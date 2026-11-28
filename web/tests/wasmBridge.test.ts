@@ -111,6 +111,52 @@ describe("StudyWasmBridge (real WASM binary)", () => {
     const t1 = bridge.getTelemetry();
     expect(t1.twinElapsedT).toBeGreaterThan(t0.tPredHorizon);
     expect(t1.twinSeparation).toBeGreaterThan(1.0);
+
+    // Even after 4000+ twin substeps, decimation MUST retain t = 0 at history[0]!
+    const hist = bridge.getDivergenceHistory();
+    expect(hist.length).toBeGreaterThan(100);
+    expect(hist[0]).toBeCloseTo(0.0, 5);
+    expect(hist[1]).toBeLessThan(-5.5);
+    bridge.dispose();
+  });
+
+  it("emits synchronized 3D+2D hero Poincare sparks, detects Rossler periods & chaos, and scores Takens unfolding", async () => {
+    const bytes = readFileSync(WASM_PATH);
+    const bridge = await StudyWasmBridge.fromBytes(bytes, 0); // Lorenz
+
+    // Hero comet emits a spark whose normalized z lies identically on Lorenz Poincare plane
+    const planeZ = bridge.getPoincarePlane()[2];
+    for (let f = 0; f < 40; f++) {
+      bridge.stepBatch(4000, 8);
+    }
+    const spark = bridge.getHeroSpark();
+    expect(spark.seq).toBeGreaterThan(0);
+    expect(Math.abs(spark.normZ - planeZ)).toBeLessThan(1e-4);
+
+    // Takens unfolding score: collapsed at tiny tau vs unfolded at optimal tau
+    bridge.setTakensTau(0.005);
+    const collapsedScore = bridge.getTelemetry().takensUnfoldScore;
+    bridge.setTakensTau(0.14);
+    const unfoldedScore = bridge.getTelemetry().takensUnfoldScore;
+    expect(collapsedScore).toBeLessThan(0.25);
+    expect(unfoldedScore).toBeGreaterThan(0.55);
+
+    // Rossler period detector: Period-1 (c=2.5), Period-2 (c=3.5), Period-4 (c=4.0), Chaos (c=5.7)
+    const cases: [number, number][] = [
+      [2.5, 1],
+      [3.5, 2],
+      [4.0, 4],
+      [5.7, 0],
+    ];
+    for (const [c, expectedPeriod] of cases) {
+      bridge.setConfig(1, 0.2, 0.2, c);
+      // Warm past transient and collect single-trajectory crossings
+      for (let i = 0; i < 4; i++) {
+        bridge.stepBatch(32000, 4);
+      }
+      const tel = bridge.getTelemetry();
+      expect(tel.detectedPeriod).toBe(expectedPeriod);
+    }
     bridge.dispose();
   });
 });

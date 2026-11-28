@@ -1,15 +1,16 @@
-// Fullscreen exact-histogram log-density + AgX-inspired Display P3 tone mapper
-// with static interleaved-gradient dither.
+// Final fullscreen HDR composite: full-res linear rgba16float density field +
+// bilinearly upsampled optical bloom + AgX-inspired Display P3 tone mapping +
+// static interleaved-gradient dither.
 
 struct ToneUniforms {
-  // x: exposure, y: gamma, z: density_scale, w: width
+  // x: bloom_strength, y: width, z: height, w: unused
   params: vec4<f32>,
-  // x: height, yzw: unused
-  extra: vec4<f32>,
 };
 
-@group(0) @binding(0) var<storage, read> hist: array<u32>;
-@group(0) @binding(1) var<uniform> tone: ToneUniforms;
+@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var bloom_sampler: sampler;
+@group(0) @binding(3) var<uniform> tone: ToneUniforms;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -36,40 +37,25 @@ fn ign_dither(coord: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let w = u32(max(tone.params.w, 1.0));
-  let h = u32(max(tone.extra.x, 1.0));
-  let px = min(u32(max(in.pos.x, 0.0)), w - 1u);
-  let py = min(u32(max(in.pos.y, 0.0)), h - 1u);
-  let base = (py * w + px) * 4u;
+  let dims = vec2<i32>(textureDimensions(hdr_tex));
+  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+  let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
 
-  // Deep-observatory radial backdrop
-  let uv = vec2<f32>(f32(px) / f32(w), f32(py) / f32(h)) * 2.0 - 1.0;
-  let r2 = dot(uv, uv);
-  let bg = vec3<f32>(0.008, 0.011, 0.019) * (1.0 - 0.35 * clamp(r2, 0.0, 1.0));
+  // Deep-observatory subtle radial backdrop
+  let centered = uv * 2.0 - 1.0;
+  let r2 = dot(centered, centered);
+  let bg = vec3<f32>(0.007, 0.010, 0.018) * (1.0 - 0.36 * clamp(r2, 0.0, 1.0));
 
-  let hits_u = hist[base + 3u];
-  if (hits_u == 0u) {
-    let d = ign_dither(in.pos.xy) / 255.0;
-    return vec4<f32>(clamp(srgb_oetf(bg) + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-  }
+  let hdr = textureLoad(hdr_tex, px, 0).rgb;
+  let bloom = textureSampleLevel(bloom_tex, bloom_sampler, uv, 0.0).rgb * tone.params.x;
+  let combined = hdr + bloom;
 
-  let hits = f32(hits_u);
-  let avg_rgb = vec3<f32>(
-    f32(hist[base + 0u]),
-    f32(hist[base + 1u]),
-    f32(hist[base + 2u])
-  ) / (hits * 256.0);
-
-  let k = max(tone.params.z, 0.1);
-  let log_d = log(1.0 + hits * k) / log(1.0 + 48.0 * k);
-  let intensity = pow(clamp(log_d * tone.params.x, 0.0, 4.0), tone.params.y);
-
-  // AgX-style soft highlight roll-off
-  let hdr = avg_rgb * intensity;
-  let luma = dot(hdr, vec3<f32>(0.22897, 0.69174, 0.07929));
+  // AgX-inspired soft highlight roll-off: retains chromatic richness through midtones,
+  // smoothly rolls caustic peaks toward luminous ivory without RGB channel clipping.
+  let luma = dot(combined, vec3<f32>(0.22897, 0.69174, 0.07929));
   let shoulder = luma / (1.0 + luma);
-  let highlight_mix = smoothstep(0.55, 2.2, luma) * 0.42;
-  let mapped = mix(hdr / (1.0 + luma * 0.72), vec3<f32>(shoulder), highlight_mix);
+  let highlight_mix = smoothstep(0.65, 2.4, luma) * 0.40;
+  let mapped = mix(combined / (1.0 + luma * 0.68), vec3<f32>(shoulder), highlight_mix);
 
   let linear_out = bg + mapped;
   let encoded = srgb_oetf(clamp(linear_out, vec3<f32>(0.0), vec3<f32>(1.0)));

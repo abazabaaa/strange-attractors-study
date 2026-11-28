@@ -272,6 +272,8 @@ pub struct TwinTracker {
     pub divergence_history: Vec<f32>, // packed [t, log10_dist]
     pub max_trail: usize,
     pub max_history: usize,
+    pub history_stride: usize,
+    pub history_step_counter: usize,
     pub escaped: bool,
 }
 
@@ -292,6 +294,8 @@ impl TwinTracker {
             divergence_history: Vec::with_capacity(max_history * 2),
             max_trail,
             max_history,
+            history_stride: 1,
+            history_step_counter: 0,
             escaped: false,
         };
         tracker.reset_from_warmup();
@@ -347,7 +351,9 @@ impl TwinTracker {
         self.trail_a.clear();
         self.trail_b.clear();
         self.divergence_history.clear();
-        self.push_sample_raw();
+        self.history_stride = 1;
+        self.history_step_counter = 0;
+        self.push_sample_raw(true);
     }
 
     #[inline]
@@ -359,7 +365,7 @@ impl TwinTracker {
     }
 
     #[inline]
-    fn push_sample_raw(&mut self) {
+    fn push_sample_raw(&mut self, force_history: bool) {
         let [cx, cy] = if self.cfg.kind.is_discrete() {
             self.view_offset_2d
         } else {
@@ -382,9 +388,12 @@ impl TwinTracker {
             1.0,
         ]);
 
-        let dist = self.separation().max(1e-16);
-        self.divergence_history
-            .extend_from_slice(&[self.elapsed_t as f32, dist.log10() as f32]);
+        if force_history || (self.history_step_counter % self.history_stride == 0) {
+            let dist = self.separation().max(1e-16);
+            self.divergence_history
+                .extend_from_slice(&[self.elapsed_t as f32, dist.log10() as f32]);
+        }
+        self.history_step_counter += 1;
     }
 
     fn compact(&mut self) {
@@ -399,10 +408,23 @@ impl TwinTracker {
             self.trail_a.drain(0..excess);
             self.trail_b.drain(0..excess);
         }
+        // Decimate by 2x instead of draining the front so t = 0 through t_pred
+        // always remain visible alongside the chaotic saturation plateau!
         let max_hist_f = self.max_history * 2;
-        if self.divergence_history.len() > max_hist_f {
-            let excess = self.divergence_history.len() - max_hist_f;
-            self.divergence_history.drain(0..excess);
+        while self.divergence_history.len() > max_hist_f {
+            let pairs = self.divergence_history.len() / 2;
+            let mut decimated = Vec::with_capacity(max_hist_f);
+            for i in (0..pairs).step_by(2) {
+                decimated.push(self.divergence_history[i * 2]);
+                decimated.push(self.divergence_history[i * 2 + 1]);
+            }
+            if pairs % 2 == 0 && pairs >= 2 {
+                let last = (pairs - 1) * 2;
+                decimated.push(self.divergence_history[last]);
+                decimated.push(self.divergence_history[last + 1]);
+            }
+            self.divergence_history = decimated;
+            self.history_stride = self.history_stride.saturating_mul(2);
         }
     }
 
@@ -418,7 +440,7 @@ impl TwinTracker {
                 break;
             }
             self.elapsed_t += self.dt;
-            self.push_sample_raw();
+            self.push_sample_raw(false);
         }
         self.compact();
     }

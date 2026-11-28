@@ -15,13 +15,14 @@ pub struct PoincareCrossing {
     pub metric: f32,
 }
 
-/// Detect an oriented Poincaré section crossing between `prev` and `next`.
+/// Detect an oriented Poincaré section crossing between `prev` and `next`,
+/// returning both the 2D section crossing and the exact 3D physical intersection point.
 #[inline]
-pub fn detect_crossing(
+pub fn detect_crossing_full(
     cfg: &AttractorConfig,
     prev: [f64; 3],
     next: [f64; 3],
-) -> Option<PoincareCrossing> {
+) -> Option<(PoincareCrossing, [f64; 3])> {
     match cfg.kind {
         AttractorKind::Lorenz => {
             if cfg.p2 <= 1.0 {
@@ -37,11 +38,14 @@ pub fn detect_crossing(
                 let x = prev[0] + alpha * (next[0] - prev[0]);
                 let y = prev[1] + alpha * (next[1] - prev[1]);
                 let s = [x, y, z0];
-                Some(PoincareCrossing {
-                    u: x,
-                    v: y,
-                    metric: cfg.point_metric(s),
-                })
+                Some((
+                    PoincareCrossing {
+                        u: x,
+                        v: y,
+                        metric: cfg.point_metric(s),
+                    },
+                    s,
+                ))
             } else {
                 None
             }
@@ -58,11 +62,14 @@ pub fn detect_crossing(
                 let z = prev[2] + alpha * (next[2] - prev[2]);
                 if y < 0.0 {
                     let s = [0.0, y, z];
-                    Some(PoincareCrossing {
-                        u: -y, // radial distance from origin along negative y-axis
-                        v: z,
-                        metric: cfg.point_metric(s),
-                    })
+                    Some((
+                        PoincareCrossing {
+                            u: -y, // radial distance from origin along negative y-axis
+                            v: z,
+                            metric: cfg.point_metric(s),
+                        },
+                        s,
+                    ))
                 } else {
                     None
                 }
@@ -70,12 +77,53 @@ pub fn detect_crossing(
                 None
             }
         }
-        AttractorKind::Henon => Some(PoincareCrossing {
-            u: next[0],
-            v: next[1],
-            metric: cfg.point_metric(next),
-        }),
+        AttractorKind::Henon => Some((
+            PoincareCrossing {
+                u: next[0],
+                v: next[1],
+                metric: cfg.point_metric(next),
+            },
+            next,
+        )),
     }
+}
+
+/// Detect an oriented Poincaré section crossing between `prev` and `next`.
+#[inline]
+pub fn detect_crossing(
+    cfg: &AttractorConfig,
+    prev: [f64; 3],
+    next: [f64; 3],
+) -> Option<PoincareCrossing> {
+    detect_crossing_full(cfg, prev, next).map(|(c, _)| c)
+}
+
+/// Detect exact temporal orbit period `p in 1..=8` from a single trajectory's
+/// chronological Poincaré crossings `[(u, v)]`. Returns `0` when chaotic/aperiodic
+/// or when fewer than 16 crossings are available.
+pub fn estimate_orbit_period(crossings_uv: &[[f64; 2]], tol: f64) -> u32 {
+    let n = crossings_uv.len();
+    if n < 16 {
+        return 0;
+    }
+    let tol2 = tol * tol;
+    for p in 1..=8usize {
+        let check_len = (p * 3).max(12).min(n - p);
+        let start = n - check_len;
+        let mut matches = true;
+        for i in start..n {
+            let du = crossings_uv[i][0] - crossings_uv[i - p][0];
+            let dv = crossings_uv[i][1] - crossings_uv[i - p][1];
+            if du * du + dv * dv > tol2 {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            return p as u32;
+        }
+    }
+    0
 }
 
 /// Canonical 2D bounding box [u_min, u_max, v_min, v_max] for the Poincaré view.

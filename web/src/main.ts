@@ -96,6 +96,9 @@ async function boot(): Promise<void> {
   let takensMode = false;
   let paused = false;
   let clearNext = true;
+  let resetRingNext = true;
+  let lastView2dCx = 0;
+  let lastView2dCy = 0;
   let bifurcRemaining = 0;
   let bifurcDirty = true;
   let panelsDirty = true;
@@ -109,6 +112,14 @@ async function boot(): Promise<void> {
     if (kind === 2 && !takensMode) {
       const rect = viewport.getBoundingClientRect();
       const aspect = rect.width / Math.max(rect.height, 1);
+      if (
+        Math.abs(camera.center2d[0] - lastView2dCx) > 1e-12 ||
+        Math.abs(camera.center2d[1] - lastView2dCy) > 1e-12
+      ) {
+        lastView2dCx = camera.center2d[0];
+        lastView2dCy = camera.center2d[1];
+        resetRingNext = true;
+      }
       wasm.setView2d(
         camera.center2d[0],
         camera.center2d[1],
@@ -131,6 +142,7 @@ async function boot(): Promise<void> {
     cachedPhasePoints = new Float32Array(0);
     lastTakensLen = -1;
     clearNext = true;
+    resetRingNext = true;
     panelsDirty = true;
     poincareDirty = true;
     if (resetBifurcation) {
@@ -419,23 +431,28 @@ async function boot(): Promise<void> {
           gamma: 0.92,
           densityScale: kind === 2 ? 1.8 : 1.0,
           clearAccum: true,
+          resetRing: true,
+          depthCue: true,
         });
         lastTakensLen = takensPts.length;
         clearNext = false;
+        resetRingNext = false;
       }
-    } else if (needDensity || clearNext) {
+    } else if (needDensity || clearNext || resetRingNext) {
       const livePts = wasm.getPointBatch();
-      // When paused (or converged then Reset View), reproject cached points instead of blanking
       const ptsToDraw = livePts.length > 0 ? livePts : cachedPhasePoints;
       gpuRenderer.render(ptsToDraw, {
         mvp,
         paletteId: kind,
-        exposure: 1.35,
+        exposure: 1.38,
         gamma: 0.92,
-        densityScale: kind === 2 ? 1.8 : 1.0,
+        densityScale: kind === 2 ? 1.85 : 1.05,
         clearAccum: clearNext,
+        resetRing: resetRingNext,
+        depthCue: !centered2d,
       });
       clearNext = false;
+      resetRingNext = false;
     }
 
     const twins = wasm.getTwinTrails();
