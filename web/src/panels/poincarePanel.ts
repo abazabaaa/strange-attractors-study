@@ -1,13 +1,13 @@
-// High-DPI zoomable 2D Poincare Cross-Section / Return Map panel.
-// Synchronized with the live attractor's oriented section crossings.
+// High-DPI zoomable 2D Poincare Cross-Section / Return Map panel with
+// synchronized 3D->2D piercing sparks, pointer-anchored zoom, and non-clipping header.
 
 import { ATTRACTORS } from "../studyConfig";
 import { AttractorKind, HeroSpark } from "../wasmBridge";
 
-const PAD_L = 36;
+const PAD_L = 34;
 const PAD_R = 12;
 const PAD_T = 22;
-const PAD_B = 22;
+const PAD_B = 20;
 
 export class PoincarePanel {
   private readonly canvas: HTMLCanvasElement;
@@ -19,6 +19,7 @@ export class PoincarePanel {
   private panU = 0;
   private panV = 0;
   private dragging = false;
+  private hovering = false;
   private lastX = 0;
   private lastY = 0;
   private lastBounds: [number, number, number, number] = [-1, 1, -1, 1];
@@ -43,6 +44,14 @@ export class PoincarePanel {
   }
 
   private bindEvents(): void {
+    this.canvas.addEventListener("pointerenter", () => {
+      this.hovering = true;
+      this.onViewChange?.();
+    });
+    this.canvas.addEventListener("pointerleave", () => {
+      this.hovering = false;
+      this.onViewChange?.();
+    });
     this.canvas.addEventListener("pointerdown", (e) => {
       this.dragging = true;
       this.lastX = e.clientX;
@@ -110,7 +119,6 @@ export class PoincarePanel {
     bounds: [number, number, number, number],
     heroSpark?: HeroSpark
   ): void {
-    // Auto-expand nominal bounds if actual crossings extend outside (e.g. Henon b = 0.45)
     let effUMin = bounds[0];
     let effUMax = bounds[1];
     let effVMin = bounds[2];
@@ -134,11 +142,12 @@ export class PoincarePanel {
     }
     const effBounds: [number, number, number, number] = [effUMin, effUMax, effVMin, effVMax];
     this.lastBounds = effBounds;
+
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
 
-    ctx.fillStyle = "#0a0f1c";
+    ctx.fillStyle = "#090e1a";
     ctx.fillRect(0, 0, this.cssW, this.cssH);
 
     const plotW = Math.max(1, this.cssW - PAD_L - PAD_R);
@@ -153,8 +162,7 @@ export class PoincarePanel {
     const vMin = midV - halfV;
     const vMax = midV + halfV;
 
-    // Plot frame & zero crosshairs
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+    ctx.strokeStyle = this.hovering ? "rgba(56, 232, 255, 0.35)" : "rgba(148, 163, 184, 0.16)";
     ctx.lineWidth = 1;
     ctx.strokeRect(PAD_L, PAD_T, plotW, plotH);
 
@@ -174,45 +182,52 @@ export class PoincarePanel {
       const sy = PAD_T + (1 - (v - vMin) / vSpan) * plotH;
       if (sx < PAD_L || sx > PAD_L + plotW || sy < PAD_T || sy > PAD_T + plotH) continue;
       const hue = kind === 0 ? 210 - m * 190 : kind === 1 ? 235 - m * 195 : 265 - m * 210;
-      ctx.fillStyle = `hsla(${hue.toFixed(0)}, 90%, 66%, 0.72)`;
-      ctx.fillRect(sx - 0.8, sy - 0.8, 1.7, 1.7);
+      ctx.fillStyle = `hsla(${hue.toFixed(0)}, 92%, 68%, 0.78)`;
+      ctx.fillRect(sx - 0.9, sy - 0.9, 1.9, 1.9);
     }
 
-    // Synchronized golden ripple spark matching the 3D Poincare plane piercing
+    // Synchronized golden ripple spark matching the 3D Poincare plane piercing!
     if (heroSpark && heroSpark.seq > 0) {
       if (heroSpark.seq !== this.lastSparkSeq) {
         this.lastSparkSeq = heroSpark.seq;
         this.sparkAge = 0;
       }
       if (this.sparkAge < 1) {
-        this.sparkAge = Math.min(1, this.sparkAge + 0.08);
+        this.sparkAge = Math.min(1, this.sparkAge + 0.065);
         const sx = PAD_L + ((heroSpark.u - uMin) / uSpan) * plotW;
         const sy = PAD_T + (1 - (heroSpark.v - vMin) / vSpan) * plotH;
         const alpha = Math.max(0, 1 - this.sparkAge);
         ctx.beginPath();
-        ctx.arc(sx, sy, 3 + this.sparkAge * 14, 0, Math.PI * 2);
+        ctx.arc(sx, sy, 3.5 + this.sparkAge * 16, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(255, 224, 102, ${(alpha * 0.95).toFixed(3)})`;
-        ctx.lineWidth = 1.8;
+        ctx.lineWidth = 2.0;
         ctx.stroke();
         ctx.beginPath();
-        ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255, 250, 220, ${alpha.toFixed(3)})`;
+        ctx.arc(sx, sy, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255, 252, 230, ${alpha.toFixed(3)})`;
         ctx.fill();
       }
     }
     ctx.restore();
 
-    // Header & axis labels
+    // Compact non-clipping header
     const meta = ATTRACTORS[kind];
-    ctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#94a3b8";
-    ctx.fillText(
-      `${meta.poincareTitle} (${count} pts${this.zoom > 1.05 ? `, ${this.zoom.toFixed(1)}×` : ""})`,
-      PAD_L,
-      14
-    );
+    const ptsLabel = count >= 1000 ? `${(count / 1000).toFixed(1)}k` : `${count}`;
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#cbd5e1";
+    ctx.fillText(`Poincaré Σ · ${ptsLabel} pts`, PAD_L, 14);
+
+    // Right-aligned zoom / scroll affordance badge
+    const rightBadge = this.zoom > 1.05 ? `${this.zoom.toFixed(1)}×` : this.hovering ? "⊕ Scroll" : "";
+    if (rightBadge) {
+      const rw = ctx.measureText(rightBadge).width;
+      ctx.fillStyle = "#38e8ff";
+      ctx.fillText(rightBadge, PAD_L + plotW - rw, 14);
+    }
+
+    ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
-    ctx.fillText(meta.poincareAxes[0], PAD_L + plotW * 0.5 - 4, this.cssH - 6);
-    ctx.fillText(meta.poincareAxes[1], 10, PAD_T + plotH * 0.5 + 3);
+    ctx.fillText(meta.poincareAxes[0], PAD_L + plotW * 0.5 - 4, this.cssH - 5);
+    ctx.fillText(meta.poincareAxes[1], 8, PAD_T + plotH * 0.5 + 3);
   }
 }
