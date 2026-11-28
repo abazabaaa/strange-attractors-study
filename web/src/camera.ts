@@ -118,18 +118,114 @@ export class StudyCamera {
     const dq = quatFromAxisAngle(axis, angle);
     this.orientation = quatNormalize(quatMul(dq, this.orientation));
 
-    // Record angular velocity for gentle inertial release glide (capped to prevent runaway spin)
+    // Record angular velocity for gentle inertial release glide (capped & smoothed)
     const safeDt = Math.max(0.008, Math.min(0.08, dtSec));
+    const instSpeed = Math.min(5.2, angle / safeDt);
+    const aligned =
+      axis[0] * this.spinAxis[0] + axis[1] * this.spinAxis[1] + axis[2] * this.spinAxis[2];
     this.spinAxis = axis;
-    this.spinSpeed = Math.min(7.5, angle / safeDt);
+    this.spinSpeed = aligned > 0.5 ? instSpeed * 0.65 + this.spinSpeed * 0.35 : instSpeed;
     return angle;
   }
 
   /**
-   * Exact screen-basis pan: drags the scene 1:1 with the pointer on screen from ANY angle,
-   * including straight overhead or upside-down.
+   * Decay stored drag velocity if the user paused their hand before releasing,
+   * preventing a stationary release from unexpectedly spinning the attractor.
    */
-  pan(dx: number, dy: number, viewportHeight = 720): void {
+  decayDragVelocity(idleSec: number): void {
+    if (!Number.isFinite(idleSec) || idleSec <= 0) return;
+    if (idleSec >= 0.08) {
+      this.spinSpeed = 0;
+      return;
+    }
+    this.spinSpeed *= Math.exp(-28 * idleSec);
+    if (this.spinSpeed < 0.15) this.spinSpeed = 0;
+  }
+
+  /**
+   * Estimate camera depth at a screen grab point (lx, ly) from visible equilibria and
+   * resident probe samples so panning locks grabbed foreground landmarks 1:1 to the cursor.
+   * Falls back to target-plane `this.distance` when grabbing empty background space.
+   */
+  pickPanDepth(
+    lx: number,
+    ly: number,
+    width: number,
+    height: number,
+    fixedPoints?: Float32Array,
+    probeSamples?: Float32Array,
+    probeCount = 0
+  ): number {
+    if (this.mode !== "3d" || width <= 0 || height <= 0) return this.distance;
+    const aspect = width / Math.max(height, 1);
+    const mvp = this.buildMatrix(aspect);
+    const { forward } = this.rotationBasis();
+    const eye: [number, number, number] = [
+      this.target[0] - forward[0] * this.distance,
+      this.target[1] - forward[1] * this.distance,
+      this.target[2] - forward[2] * this.distance,
+    ];
+
+    const camDepth = (px: number, py: number, pz: number): number =>
+      (px - eye[0]) * forward[0] + (py - eye[1]) * forward[1] + (pz - eye[2]) * forward[2];
+
+    // 1. Prefer exact visible equilibrium landmark if grabbed within 28 px
+    if (fixedPoints && fixedPoints.length >= 4) {
+      let bestDist2 = 28 * 28;
+      let bestZ: number | null = null;
+      const nFp = Math.floor(fixedPoints.length / 4);
+      for (let i = 0; i < nFp; i++) {
+        const px = fixedPoints[i * 4];
+        const py = fixedPoints[i * 4 + 1];
+        const pz = fixedPoints[i * 4 + 2];
+        const sc = this.projectToScreen([px, py, pz], mvp, width, height);
+        if (!sc) continue;
+        const d2 = (sc[0] - lx) * (sc[0] - lx) + (sc[1] - ly) * (sc[1] - ly);
+        const z = camDepth(px, py, pz);
+        if (z > 0.05 && d2 <= bestDist2) {
+          bestDist2 = d2;
+          bestZ = z;
+        }
+      }
+      if (bestZ !== null) {
+        return Math.max(0.12, Math.min(Math.max(this.distance * 1.5, 16.0), bestZ));
+      }
+    }
+
+    // 2. Otherwise inspect resident 3D probe samples within 24 px of grab point
+    if (probeSamples && probeCount > 0) {
+      const hitDepths: number[] = [];
+      const r2 = 24 * 24;
+      const n = Math.min(probeCount, Math.floor(probeSamples.length / 4));
+      for (let i = 0; i < n; i++) {
+        const px = probeSamples[i * 4];
+        const py = probeSamples[i * 4 + 1];
+        const pz = probeSamples[i * 4 + 2];
+        const sc = this.projectToScreen([px, py, pz], mvp, width, height);
+        if (!sc) continue;
+        const d2 = (sc[0] - lx) * (sc[0] - lx) + (sc[1] - ly) * (sc[1] - ly);
+        if (d2 <= r2) {
+          const z = camDepth(px, py, pz);
+          if (z > 0.05) hitDepths.push(z);
+        }
+      }
+      if (hitDepths.length >= 3) {
+        hitDepths.sort((a, b) => a - b);
+        // 20th-percentile near surface rejects stray outliers while locking foreground lobes
+        const zNear = hitDepths[Math.floor(hitDepths.length * 0.2)];
+        return Math.max(0.12, Math.min(Math.max(this.distance * 1.5, 16.0), zNear));
+      }
+    }
+
+    return this.distance;
+  }
+
+  /**
+   * Exact screen-basis pan: drags the scene 1:1 with the pointer on screen from ANY angle,
+   * including straight overhead or upside-down. When `panDepth` matches a grabbed foreground
+   * landmark's camera depth, that landmark stays locked 1:1 under the pointer!
+   */
+  pan(dx: number, dy: number, viewportHeight = 720, panDepth?: number): void {
     if (dx === 0 && dy === 0) return;
     if (this.mode === "2d") {
       this.orbit(dx, dy, viewportHeight, viewportHeight);
@@ -137,8 +233,12 @@ export class StudyCamera {
     }
     this.stopInertia();
     const { right, up } = this.rotationBasis();
+    const depth =
+      panDepth !== undefined && Number.isFinite(panDepth) && panDepth > 0.05
+        ? panDepth
+        : this.distance;
     const worldPerPx =
-      (2.0 * this.distance * Math.tan(this.fovY * 0.5)) / Math.max(viewportHeight, 1);
+      (2.0 * depth * Math.tan(this.fovY * 0.5)) / Math.max(viewportHeight, 1);
     const moveX = -dx * worldPerPx;
     const moveY = dy * worldPerPx;
     this.target[0] += right[0] * moveX + up[0] * moveY;
@@ -149,7 +249,7 @@ export class StudyCamera {
   /**
    * Smooth zoom / dolly:
    * - In 2D mode: exact f64 cursor-anchored zoom up to 50,000x.
-   * - In 3D mode: cursor-anchored dolly on the target plane (keeps inspected feature under cursor!).
+   * - In 3D mode: exact cursor-anchored dolly on the target plane (keeps inspected point locked under cursor!).
    */
   zoom(factor: number, ndcX = 0, ndcY = 0, aspect = 1): void {
     if (!Number.isFinite(factor) || factor <= 0 || Math.abs(factor - 1) < 1e-7) return;
@@ -159,11 +259,11 @@ export class StudyCamera {
       const nextDist = Math.max(0.18, Math.min(16.0, prevDist * factor));
       const deltaDist = prevDist - nextDist;
       if (Math.abs(deltaDist) > 1e-7 && (Math.abs(ndcX) > 1e-4 || Math.abs(ndcY) > 1e-4)) {
-        // Shift target gently toward cursor ray on target plane so zoomed feature stays anchored
+        // Exact target-plane ray anchor: keeps the point at (ndcX, ndcY) stationary across repeated zooms
         const { right, up } = this.rotationBasis();
         const halfH = Math.tan(this.fovY * 0.5);
-        const shiftX = ndcX * halfH * safeAspect * deltaDist * 0.65;
-        const shiftY = ndcY * halfH * deltaDist * 0.65;
+        const shiftX = ndcX * halfH * safeAspect * deltaDist;
+        const shiftY = ndcY * halfH * deltaDist;
         this.target[0] += right[0] * shiftX + up[0] * shiftY;
         this.target[1] += right[1] * shiftX + up[1] * shiftY;
         this.target[2] += right[2] * shiftX + up[2] * shiftY;
@@ -180,13 +280,22 @@ export class StudyCamera {
 
   /**
    * Advance smooth inertial damping after user releases drag.
+   * While dragging is still active, decays stored velocity rapidly so holding still
+   * before releasing never causes an unexpected post-release rotation!
    * Returns true if the camera moved this frame (caller should reproject).
    */
   stepDamping(dtSec: number, isDragging: boolean): boolean {
-    if (isDragging || this.mode !== "3d") {
+    if (this.mode !== "3d") {
       return false;
     }
     const safeDt = Math.max(0, Math.min(0.05, dtSec));
+    if (isDragging) {
+      if (this.spinSpeed > 0) {
+        this.spinSpeed *= Math.exp(-24.0 * safeDt);
+        if (this.spinSpeed < 0.05) this.spinSpeed = 0;
+      }
+      return false;
+    }
     let moved = false;
 
     if (this.spinSpeed > 0.015) {

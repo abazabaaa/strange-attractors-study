@@ -48,6 +48,15 @@ interface WasmExports extends WebAssembly.Exports {
   study_set_takens_tau(ptr: number, tau: number): void;
   study_reset_twin(ptr: number, eps0: number): void;
   study_set_view_2d(ptr: number, cx: number, cy: number, halfW: number, halfH: number): void;
+  study_set_view_2d_split(
+    ptr: number,
+    originX: number,
+    originY: number,
+    cullCx: number,
+    cullCy: number,
+    halfW: number,
+    halfH: number
+  ): void;
   study_step_batch(ptr: number, count: number, twinSubsteps: number): number;
   study_bifurc_begin(ptr: number, cols: number, samplesPerCol: number): void;
   study_bifurc_step(ptr: number, maxCols: number): number;
@@ -125,6 +134,17 @@ export class StudyWasmBridge {
 
   setView2d(cx: number, cy: number, halfW: number, halfH: number): void {
     this.ex.study_set_view_2d(this.ptr, cx, cy, halfW, halfH);
+  }
+
+  setView2dSplit(
+    originX: number,
+    originY: number,
+    cullCx: number,
+    cullCy: number,
+    halfW: number,
+    halfH: number
+  ): void {
+    this.ex.study_set_view_2d_split(this.ptr, originX, originY, cullCx, cullCy, halfW, halfH);
   }
 
   stepBatch(count: number, twinSubsteps: number): number {

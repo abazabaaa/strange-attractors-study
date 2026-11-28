@@ -35,7 +35,8 @@ export interface GestureHandlers {
   onDrag?: (info: DragMoveInfo) => void;
   onPinchPan?: (centroidDx: number, centroidDy: number, scaleFactor: number, cx: number, cy: number) => void;
   onTap?: (clientX: number, clientY: number) => void;
-  onEnd?: () => void;
+  /** Called when all pointers lift or cancel. `idleSec` is time elapsed since last movement. */
+  onEnd?: (idleSec: number) => void;
   onWheel?: (info: WheelGestureInfo) => void;
   onDoubleClick?: (clientX: number, clientY: number) => void;
 }
@@ -75,6 +76,7 @@ export class SurfaceGestureController {
   private readonly handlers: GestureHandlers;
   private readonly pointers = new Map<number, TrackedPointer>();
   private primaryId: number | null = null;
+  private gestureHadMultiTouch = false;
   private lastPinchDist = 0;
   private lastPinchCx = 0;
   private lastPinchCy = 0;
@@ -96,6 +98,7 @@ export class SurfaceGestureController {
   private finishPointer(pointerId: number, allowTap: boolean): void {
     const p = this.pointers.get(pointerId);
     if (!p) return;
+    const idleSec = Math.max(0, (performance.now() - p.lastMs) / 1000);
     this.pointers.delete(pointerId);
     try {
       if (this.el.hasPointerCapture?.(pointerId)) {
@@ -107,6 +110,7 @@ export class SurfaceGestureController {
 
     const wasSingleTap =
       allowTap &&
+      !this.gestureHadMultiTouch &&
       this.pointers.size === 0 &&
       pointerId === this.primaryId &&
       p.button === 0 &&
@@ -120,8 +124,9 @@ export class SurfaceGestureController {
       remaining.lastMs = performance.now();
     } else if (this.pointers.size === 0) {
       this.primaryId = null;
+      this.gestureHadMultiTouch = false;
       this.setGrabbingClass(false);
-      this.handlers.onEnd?.();
+      this.handlers.onEnd?.(idleSec);
     }
 
     if (wasSingleTap) {
@@ -145,8 +150,10 @@ export class SurfaceGestureController {
       if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 1 && e.button !== 2) {
         return;
       }
-      // Limit to 2 simultaneous contacts
-      if (this.pointers.size >= 2) return;
+      // Surfaces without a pinch handler are strictly single-pointer so a second touch
+      // never freezes or hijacks a 1D scrubber (e.g. BifurcationPanel).
+      const maxPointers = this.handlers.onPinchPan ? 2 : 1;
+      if (this.pointers.size >= maxPointers) return;
 
       const panMode = e.button === 1 || e.button === 2 || e.shiftKey;
       const now = performance.now();
@@ -171,9 +178,11 @@ export class SurfaceGestureController {
 
       if (this.pointers.size === 1) {
         this.primaryId = e.pointerId;
+        this.gestureHadMultiTouch = false;
         this.setGrabbingClass(true);
         this.handlers.onStart?.(e.clientX, e.clientY, panMode);
       } else if (this.pointers.size === 2) {
+        this.gestureHadMultiTouch = true;
         const [a, b] = [...this.pointers.values()];
         this.lastPinchDist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
         this.lastPinchCx = (a.x + b.x) * 0.5;

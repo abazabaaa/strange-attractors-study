@@ -92,8 +92,18 @@ async function boot(): Promise<void> {
   const mSum = document.getElementById("m-sum") as HTMLSpanElement;
   const mTpred = document.getElementById("m-tpred") as HTMLSpanElement;
 
+  let wasmReady: StudyWasmBridge | null = null;
   const gpuRenderer = new WebGpuAttractorRenderer(gpuCanvas, (b) => {
     backendBadge.textContent = b === "webgpu" ? "WebGPU HDR" : "Canvas2D";
+    if (b === "canvas2d" && wasmReady) {
+      // Recover immediately from runtime GPU loss even while paused (no blank fallback canvas!)
+      clearNext = true;
+      lastTakensRev = -1;
+      if (paused && !takensMode) {
+        wasmReady.stepBatch(kind === 2 ? 48000 : 32000, 0);
+        sweptResetFrames = 1;
+      }
+    }
   });
   const [wasm] = await Promise.all([
     StudyWasmBridge.fromUrl("/wasm/attractor_wasm.wasm", 0),
@@ -146,44 +156,66 @@ async function boot(): Promise<void> {
   // Wall-clock step accumulator so Level II crosses t_pred identically at 30 Hz, 60 Hz, & 120 Hz
   let twinStepAccum = 0;
   let sweptResetFrames = 0;
+  let activePanDepth: number | null = null;
+  wasmReady = wasm;
 
   const sliderInputs: HTMLInputElement[] = [];
   const sliderReadouts: HTMLSpanElement[] = [];
 
   /**
-   * Synchronize Hénon 2D f64 culling bounds with WASM.
-   * When `allowReanchor` is true (and not paused), re-centers `ringOrigin2d` ONLY when
-   * the user has panned/zoomed far enough from the current origin that newly exposed
-   * high-zoom Cantor regions need fresh f64-centered points. During active drags or while
-   * paused, `ringOrigin2d` stays locked so the 524k GPU ring is NEVER erased!
+   * Synchronize Hénon 2D f64 culling bounds with WASM while keeping `ringOrigin2d` decoupled
+   * from `camera.center2d` so panning (even 560+ px at 500× zoom) NEVER wipes the 524k GPU ring!
+   * Only re-anchors `ringOrigin2d` at extreme off-origin deep zoom (>2048× viewport half-width)
+   * or when an explicit reset moves the origin, repopulating immediately if paused.
    */
-  function syncView2d(allowReanchor = false, forceResetOrigin = false): void {
+  function syncView2d(
+    allowReanchor = false,
+    forceResetOrigin = false,
+    fromApplyConfig = false
+  ): void {
     if (kind !== 2 || takensMode) return;
     const rect = viewport.getBoundingClientRect();
     const aspect = rect.width / Math.max(rect.height, 1);
     const halfW = aspect / camera.zoom2d;
     const halfH = 1.0 / camera.zoom2d;
 
-    if (forceResetOrigin) {
+    const driftX = Math.abs(camera.center2d[0] - ringOrigin2d[0]);
+    const driftY = Math.abs(camera.center2d[1] - ringOrigin2d[1]);
+    const originMoved = driftX > 1e-9 || driftY > 1e-9;
+
+    if (forceResetOrigin && (fromApplyConfig || originMoved)) {
       ringOrigin2d = [camera.center2d[0], camera.center2d[1]];
       resetRingNext = true;
-      wasm.setView2d(ringOrigin2d[0], ringOrigin2d[1], halfW, halfH);
+      wasm.setView2dSplit(
+        ringOrigin2d[0],
+        ringOrigin2d[1],
+        camera.center2d[0],
+        camera.center2d[1],
+        halfW,
+        halfH
+      );
+      if (paused && !fromApplyConfig) {
+        // Keep paused viewport densely populated when Reset View jumps back from deep zoom
+        wasm.stepBatch(48000, 0);
+        sweptResetFrames = 1;
+      }
       return;
     }
 
-    const driftX = Math.abs(camera.center2d[0] - ringOrigin2d[0]);
-    const driftY = Math.abs(camera.center2d[1] - ringOrigin2d[1]);
-    if (allowReanchor && !paused && (driftX > halfW * 0.85 || driftY > halfH * 0.85)) {
+    if (allowReanchor && !paused && (driftX > halfW * 2048 || driftY > halfH * 2048)) {
       ringOrigin2d = [camera.center2d[0], camera.center2d[1]];
       resetRingNext = true;
+      sweptResetFrames = 2;
     }
 
-    // Pad culling box to cover both ringOrigin2d and current camera view so streaming points fill edges
-    wasm.setView2d(
+    // Cull tightly around live camera.center2d while packing relative to persistent ringOrigin2d!
+    wasm.setView2dSplit(
       ringOrigin2d[0],
       ringOrigin2d[1],
-      halfW + driftX * 1.1,
-      halfH + driftY * 1.1
+      camera.center2d[0],
+      camera.center2d[1],
+      halfW,
+      halfH
     );
   }
 
@@ -197,7 +229,8 @@ async function boot(): Promise<void> {
     wasm.setConfig(kind, params[0], params[1], params[2]);
     wasm.setTakensTau(tau);
     wasm.resetTwin(eps0);
-    syncView2d(false, true);
+    lastAppliedSwept = params[ATTRACTORS[kind].sweptIndex];
+    syncView2d(false, true, true);
     lastTakensRev = -1;
     clearNext = true;
     resetRingNext = true;
@@ -224,8 +257,10 @@ async function boot(): Promise<void> {
     const idx = meta.sweptIndex;
     const spec = meta.params[idx];
     const clamped = clampParam(spec, value);
-    const quantTol = fromUser ? 1e-4 : 0.035;
-    if (Number.isFinite(lastAppliedSwept) && Math.abs(clamped - lastAppliedSwept) < quantTol) {
+    if (fromUser) {
+      // Compare directly against live parameter value so inspector slider edits never leave stale dedup state
+      if (Math.abs(clamped - params[idx]) < 1e-4) return;
+    } else if (Number.isFinite(lastAppliedSwept) && Math.abs(clamped - lastAppliedSwept) < 0.035) {
       return;
     }
     lastAppliedSwept = clamped;
@@ -486,7 +521,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  btnCantorDive.addEventListener("click", () => {
+  function startCantorDive(): void {
     paused = false;
     btnPause.textContent = "Pause";
     btnPause.classList.remove("active");
@@ -500,7 +535,9 @@ async function boot(): Promise<void> {
     updateAttractorTabsUI();
     applyConfig(true);
     choreographer.start("henon_dive", 2);
-  });
+  }
+
+  btnCantorDive.addEventListener("click", startCantorDive);
 
   btnBifSweep.addEventListener("click", () => {
     if (choreographer.currentDemo() === "bifurc_sweep" || choreographer.currentDemo() === "cascade") {
@@ -580,22 +617,44 @@ async function boot(): Promise<void> {
   tauSlider.addEventListener("input", () => setTauLive(Number(tauSlider.value), true));
   tauBottomSlider.addEventListener("input", () => setTauLive(Number(tauBottomSlider.value), true));
 
-  // Unified viewport gesture controller (quaternion trackball, screen-basis pan,
+  function samplePanDepth(clientX: number, clientY: number): number {
+    if (camera.mode !== "3d") return camera.distance;
+    const rect = viewport.getBoundingClientRect();
+    const lx = clientX - rect.left;
+    const ly = clientY - rect.top;
+    const probe = gpuRenderer.getProbeSamples();
+    return camera.pickPanDepth(
+      lx,
+      ly,
+      rect.width || 1280,
+      rect.height || 720,
+      wasm.getFixedPoints(),
+      probe.data,
+      probe.count
+    );
+  }
+
+  // Unified viewport gesture controller (quaternion trackball, depth-locked screen-basis pan,
   // multi-touch pinch/pan, macOS trackpad wheel normalization, tap-only reticle dive)
   const viewportGesture = new SurfaceGestureController(viewport, {
     shouldIgnoreTarget: (target) =>
       Boolean((target as HTMLElement | null)?.closest("button, input, .view-presets")),
-    onStart: () => {
+    onStart: (clientX, clientY, panMode) => {
       choreographer.cancel();
       camera.stopInertia();
+      activePanDepth = panMode ? samplePanDepth(clientX, clientY) : null;
     },
-    onDrag: ({ dx, dy, panMode, dtSec }) => {
+    onDrag: ({ dx, dy, clientX, clientY, panMode, dtSec }) => {
       if (Math.hypot(dx, dy) > 0.5) hasDraggedOnce = true;
       const w = viewport.clientWidth || 1280;
       const h = viewport.clientHeight || 720;
       if (panMode) {
-        camera.pan(dx, dy, h);
+        if (activePanDepth === null) {
+          activePanDepth = samplePanDepth(clientX, clientY);
+        }
+        camera.pan(dx, dy, h, activePanDepth);
       } else {
+        activePanDepth = null;
         const rotatedRad = camera.orbit(dx, dy, w, h, dtSec);
         userOrbitRadians += rotatedRad;
       }
@@ -610,8 +669,15 @@ async function boot(): Promise<void> {
       const ndcX = ((cx - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
       const ndcY = 1 - ((cy - rect.top) / Math.max(rect.height, 1)) * 2;
       const aspect = rect.width / Math.max(rect.height, 1);
-      camera.pan(cdx, cdy, rect.height || 720);
+      if (activePanDepth === null && camera.mode === "3d") {
+        activePanDepth = samplePanDepth(cx, cy);
+      }
+      camera.pan(cdx, cdy, rect.height || 720, activePanDepth ?? undefined);
+      const prevDist = camera.distance;
       camera.zoom(scale, ndcX, ndcY, aspect);
+      if (activePanDepth !== null && prevDist > 1e-6) {
+        activePanDepth = Math.max(0.12, activePanDepth * (camera.distance / prevDist));
+      }
       if (kind === 2 && !takensMode && camera.zoom2d > 4) userZoomedHenon = true;
       syncView2d(false, false);
       clearNext = true;
@@ -621,14 +687,12 @@ async function boot(): Promise<void> {
       const lx = clientX - rect.left;
       const ly = clientY - rect.top;
       if (overlay.hitTestCantorReticle(lx, ly)) {
-        paused = false;
-        btnPause.textContent = "Pause";
-        btnPause.classList.remove("active");
-        choreographer.start("henon_dive", 2);
+        startCantorDive();
       }
     },
-    onEnd: () => {
-      // On drag release, allow progressive f64 re-anchoring if Hénon drifted far while running
+    onEnd: (idleSec) => {
+      activePanDepth = null;
+      camera.decayDragVelocity(idleSec);
       syncView2d(true, false);
     },
     onWheel: ({ deltaX, deltaY, isPinch, clientX, clientY }) => {
