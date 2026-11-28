@@ -79,6 +79,7 @@ async function boot(): Promise<void> {
   const unfoldPct = document.getElementById("unfold-pct") as HTMLSpanElement;
   const tauBottomSlider = document.getElementById("tau-bottom-slider") as HTMLInputElement;
   const tauBottomVal = document.getElementById("tau-bottom-val") as HTMLSpanElement;
+  const tauDock = document.getElementById("tau-dock") as HTMLDivElement;
 
   const regimeBadge = document.getElementById("regime-badge") as HTMLSpanElement;
   const mL1 = document.getElementById("m-l1") as HTMLSpanElement;
@@ -703,9 +704,11 @@ async function boot(): Promise<void> {
       btnBifSweep.textContent = "▶ Sweep";
     }
 
-    // Highlight diegetic affordance cards gently
+    // Highlight diegetic affordance cards & bottom tau dock gently
     btnPerturb.classList.toggle("glowing", choreo.highlightAffordance === "split_btn");
-    cardTakens.classList.toggle("highlight-glow", choreo.highlightAffordance === "tau_slider");
+    const highlightTau = choreo.highlightAffordance === "tau_slider";
+    cardTakens.classList.toggle("highlight-glow", highlightTau);
+    tauDock.classList.toggle("highlight-glow", highlightTau);
 
     // 2. Incremental non-blocking bifurcation sweep
     if (bifurcRemaining > 0) {

@@ -75,9 +75,9 @@
             </div>
             <div id="takens-bottom-box" class="panel-box takens-bottom-box hidden">
               <canvas id="takens-bottom-canvas"></canvas>
-              <div class="tau-dock">
-                <span class="tau-tag">τ</span>
-                <input id="tau-bottom-slider" type="range" min="0.01" max="0.35" step="0.005" value="0.14" />
+              <div id="tau-dock" class="tau-dock">
+                <label class="tau-tag" for="tau-bottom-slider">τ</label>
+                <input id="tau-bottom-slider" type="range" aria-label="Takens delay tau" min="0.01" max="0.35" step="0.005" value="0.14" />
                 <span id="tau-bottom-val" class="mono-val">0.140</span>
               </div>
             </div>
