@@ -7,7 +7,7 @@ import { AttractorKind, BifurcationData } from "../wasmBridge";
 
 const PAD_L = 40;
 const PAD_R = 14;
-const PAD_T = 26;
+const PAD_T = 28;
 const PAD_B = 20;
 
 export class BifurcationPanel {

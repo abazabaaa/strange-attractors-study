@@ -298,9 +298,10 @@ export class OverlayRenderer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const anchor = clipped.reduce((best, p) => (p[0] > best[0] ? p : best), clipped[0]);
-    const lx = Math.max(12, Math.min(this.cssW - 140, anchor[0] + 6));
-    const ly = Math.max(20, Math.min(this.cssH - 16, anchor[1] - 6));
+    // Anchor label to the topmost visible corner of the section plane so it never overlaps F- or C+
+    const anchor = clipped.reduce((best, p) => (p[1] < best[1] ? p : best), clipped[0]);
+    const lx = Math.max(12, Math.min(this.cssW - 140, anchor[0] + 8));
+    const ly = Math.max(22, Math.min(this.cssH - 16, anchor[1] - 4));
     ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "rgba(186, 230, 253, 0.9)";
     ctx.fillText(label, lx, ly);
@@ -471,7 +472,7 @@ export class OverlayRenderer {
 
   private drawAxisTriad(camera: StudyCamera, takensMode: boolean, is2d: boolean): void {
     const ctx = this.ctx;
-    const ox = 46;
+    const ox = takensMode ? 64 : 46;
     const oy = this.cssH - 44;
     const len = 28;
     const labels = takensMode ? ["x(t)", "x(t−τ)", "x(t−2τ)"] : ["x", "y", "z"];

@@ -353,7 +353,8 @@ async function boot(): Promise<void> {
     cardParams.classList.toggle("hidden", f === "none" || f === "shadow");
     cardLyap.classList.toggle("hidden", f === "none");
     cardSplit.classList.toggle("hidden", !(f === "split" || f === "all"));
-    cardTakens.classList.toggle("hidden", !(f === "shadow" || f === "all"));
+    // Level V uses the full-width bottom 1D Wire + τ dock; keep the sidebar Takens card for Lab only
+    cardTakens.classList.toggle("hidden", f !== "all");
 
     updateAttractorTabsUI();
     resizeAll();
@@ -756,12 +757,13 @@ async function boot(): Promise<void> {
         gpuRenderer.render(takensPts, {
           mvp,
           paletteId: kind,
-          exposure: 1.7,
-          gamma: 0.92,
-          densityScale: kind === 2 ? 1.85 : 1.05,
+          exposure: 2.35,
+          gamma: 0.88,
+          densityScale: kind === 2 ? 2.5 : 2.3,
           clearAccum: true,
           resetRing: true,
           depthCue: true,
+          bloomStrength: 0.42,
         });
         lastTakensLen = takensPts.length;
         clearNext = false;
