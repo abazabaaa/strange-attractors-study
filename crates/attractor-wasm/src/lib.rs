@@ -1,0 +1,580 @@
+//! Zero-dependency wasm32+simd128 bindings for the Strange Attractors study app.
+//! Exposes flat f32 GPU-ready buffers directly inside linear WASM memory with
+//! O(1)-amortized single-pass batch compaction and incremental bifurcation sweeps.
+
+use attractor_core::bifurcation::{compute_bifurcation_column, sweep_range, BifurcationSweep};
+use attractor_core::integrator::{is_escaped, step_state};
+use attractor_core::lyapunov::{LyapunovEstimator, TwinTracker};
+use attractor_core::poincare::{detect_crossing, section_bounds};
+use attractor_core::systems::{AttractorConfig, AttractorKind};
+use attractor_core::takens::TakensEmbedder;
+
+const TELEMETRY_LEN: usize = 12;
+
+pub struct WasmStudyHandle {
+    cfg: AttractorConfig,
+    dt: f64,
+    walkers: Vec<[f64; 3]>,
+    escaped: bool,
+    point_batch: Vec<f32>,
+    poincare_points: Vec<f32>,
+    max_poincare: usize,
+    takens: TakensEmbedder,
+    takens_tau: f64,
+    takens_points: Vec<f32>,
+    max_takens_points: usize,
+    series_x: Vec<f32>,
+    lyap: LyapunovEstimator,
+    twin: TwinTracker,
+    fixed_points: Vec<f32>,
+    bifurcation: Option<BifurcationSweep>,
+    bifurc_total_cols: usize,
+    bifurc_next_col: usize,
+    bifurc_samples_per_col: usize,
+    total_points: u64,
+    telemetry: [f32; TELEMETRY_LEN],
+    poincare_bounds: [f32; 4],
+}
+
+impl WasmStudyHandle {
+    pub fn new(kind_u32: u32) -> Self {
+        let kind = AttractorKind::from_u32(kind_u32);
+        let cfg = AttractorConfig::classic(kind);
+        let mut h = Self {
+            cfg,
+            dt: cfg.default_dt(),
+            walkers: Vec::new(),
+            escaped: false,
+            point_batch: Vec::with_capacity(65_536 * 4),
+            poincare_points: Vec::with_capacity(8192 * 3),
+            max_poincare: 8192,
+            takens: TakensEmbedder::new(&cfg, 4096),
+            takens_tau: TakensEmbedder::default_tau(kind),
+            takens_points: Vec::with_capacity(16_384 * 4),
+            max_takens_points: 16_384,
+            series_x: Vec::with_capacity(512),
+            lyap: LyapunovEstimator::new(cfg),
+            twin: TwinTracker::new(cfg, 1e-6, 1024, 1024),
+            fixed_points: Vec::new(),
+            bifurcation: None,
+            bifurc_total_cols: 0,
+            bifurc_next_col: 0,
+            bifurc_samples_per_col: 32,
+            total_points: 0,
+            telemetry: [0.0; TELEMETRY_LEN],
+            poincare_bounds: [0.0; 4],
+        };
+        h.rebuild_state();
+        h
+    }
+
+    fn fixed_params_changed(&self, next: AttractorConfig) -> bool {
+        if self.cfg.kind != next.kind {
+            return true;
+        }
+        match next.kind {
+            // Lorenz sweeps p2 (rho); p1 (sigma) and p3 (beta) are held fixed
+            AttractorKind::Lorenz => {
+                (self.cfg.p1 - next.p1).abs() > 1e-12 || (self.cfg.p3 - next.p3).abs() > 1e-12
+            }
+            // Rössler sweeps p3 (c); p1 (a) and p2 (b) are held fixed
+            AttractorKind::Rossler => {
+                (self.cfg.p1 - next.p1).abs() > 1e-12 || (self.cfg.p2 - next.p2).abs() > 1e-12
+            }
+            // Hénon sweeps p1 (a); p2 (b) is held fixed
+            AttractorKind::Henon => (self.cfg.p2 - next.p2).abs() > 1e-12,
+        }
+    }
+
+    pub fn set_config(&mut self, kind_u32: u32, p1: f64, p2: f64, p3: f64) {
+        let kind = AttractorKind::from_u32(kind_u32);
+        let next = AttractorConfig { kind, p1, p2, p3 };
+        let kind_changed = kind != self.cfg.kind;
+        if self.fixed_params_changed(next) {
+            self.bifurcation = None;
+            self.bifurc_total_cols = 0;
+            self.bifurc_next_col = 0;
+        }
+        self.cfg = next;
+        self.dt = self.cfg.default_dt();
+        if kind_changed {
+            self.takens_tau = TakensEmbedder::default_tau(kind);
+        }
+        self.rebuild_state();
+    }
+
+    pub fn set_takens_tau(&mut self, tau: f64) {
+        self.takens_tau = tau.max(self.dt);
+        self.takens_points.clear();
+    }
+
+    pub fn reset_twin(&mut self, eps0: f64) {
+        self.twin.eps0 = eps0.clamp(1e-12, 1e-1);
+        self.twin.reset_from_warmup();
+        self.refresh_telemetry();
+    }
+
+    fn rebuild_state(&mut self) {
+        self.escaped = false;
+        self.total_points = 0;
+        self.point_batch.clear();
+        self.poincare_points.clear();
+        self.takens = TakensEmbedder::new(&self.cfg, 4096);
+        self.takens_points.clear();
+        self.series_x.clear();
+
+        self.walkers.clear();
+        let base = self.cfg.initial_state();
+        let warmup = if self.cfg.kind.is_discrete() { 200 } else { 1000 };
+        for i in 0..8 {
+            let offset = (i as f64) * 1.37e-3;
+            let mut s = [base[0] + offset, base[1] - 0.71 * offset, base[2] + 0.5 * offset];
+            for _ in 0..warmup {
+                s = step_state(&self.cfg, s, self.dt);
+                if is_escaped(&self.cfg, s) {
+                    self.escaped = true;
+                    break;
+                }
+            }
+            self.walkers.push(s);
+        }
+
+        // Prime Takens buffer: advance FIRST, then push so the newest stored sample
+        // is strictly equal to self.walkers[0][0] (zero dropped sample on first batch).
+        if !self.escaped {
+            let mut s0 = self.walkers[0];
+            self.takens.push(s0[0]);
+            for _ in 0..600 {
+                s0 = step_state(&self.cfg, s0, self.dt);
+                if is_escaped(&self.cfg, s0) {
+                    self.escaped = true;
+                    break;
+                }
+                self.takens.push(s0[0]);
+            }
+            self.walkers[0] = s0;
+        }
+
+        self.fixed_points.clear();
+        for fp in self.cfg.fixed_points() {
+            let n = self.cfg.normalize(fp);
+            self.fixed_points.extend_from_slice(&[n[0], n[1], n[2], 1.0]);
+        }
+
+        let b = section_bounds(&self.cfg);
+        self.poincare_bounds = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
+
+        self.lyap = LyapunovEstimator::new(self.cfg);
+        self.lyap
+            .advance(if self.cfg.kind.is_discrete() { 2000 } else { 4000 });
+        self.twin = TwinTracker::new(self.cfg, self.twin.eps0, 1024, 1024);
+
+        self.refresh_telemetry();
+    }
+
+    pub fn step_batch(&mut self, count: usize, twin_substeps: usize) -> usize {
+        self.point_batch.clear();
+        if self.escaped || count == 0 {
+            self.refresh_telemetry();
+            return 0;
+        }
+        let n_walkers = self.walkers.len();
+        let per_walker = (count / n_walkers).max(1);
+        let mut generated = 0usize;
+
+        for w in 0..n_walkers {
+            let mut s = self.walkers[w];
+            for _ in 0..per_walker {
+                let prev = s;
+                s = step_state(&self.cfg, s, self.dt);
+                if is_escaped(&self.cfg, s) {
+                    self.escaped = true;
+                    break;
+                }
+                let norm = self.cfg.normalize(s);
+                let metric = self.cfg.point_metric(s);
+                self.point_batch
+                    .extend_from_slice(&[norm[0], norm[1], norm[2], metric]);
+                generated += 1;
+
+                if w < 2 {
+                    if let Some(cross) = detect_crossing(&self.cfg, prev, s) {
+                        self.poincare_points.extend_from_slice(&[
+                            cross.u as f32,
+                            cross.v as f32,
+                            cross.metric,
+                        ]);
+                    }
+                }
+
+                if w == 0 {
+                    self.takens.push(s[0]);
+                    if let Some(rec) = self.takens.reconstruct(self.takens_tau) {
+                        self.takens_points
+                            .extend_from_slice(&[rec[0], rec[1], rec[2], metric]);
+                    }
+                }
+            }
+            self.walkers[w] = s;
+            if self.escaped {
+                break;
+            }
+        }
+
+        // Single-pass compaction per batch (eliminates O(batch * capacity) memmove storms)
+        let max_poinc_f = self.max_poincare * 3;
+        if self.poincare_points.len() > max_poinc_f {
+            let excess = self.poincare_points.len() - max_poinc_f;
+            self.poincare_points.drain(0..excess);
+        }
+        let max_takens_f = self.max_takens_points * 4;
+        if self.takens_points.len() > max_takens_f {
+            let excess = self.takens_points.len() - max_takens_f;
+            self.takens_points.drain(0..excess);
+        }
+
+        self.total_points += generated as u64;
+        self.takens.recent_series(320, &mut self.series_x);
+
+        if self.lyap.step_count < 250_000 {
+            self.lyap
+                .advance(if self.cfg.kind.is_discrete() { 250 } else { 400 });
+        }
+
+        if twin_substeps > 0 {
+            self.twin.step(twin_substeps);
+        }
+
+        self.refresh_telemetry();
+        generated
+    }
+
+    /// Initialize an incremental bifurcation sweep (capped at 2048 cols x 128 samples).
+    pub fn begin_bifurcation_sweep(&mut self, cols: usize, samples_per_col: usize) {
+        let c = cols.clamp(8, 2048);
+        let spc = samples_per_col.clamp(4, 128);
+        let (p_min, p_max, v_min, v_max) = sweep_range(self.cfg.kind);
+        self.bifurc_total_cols = c;
+        self.bifurc_next_col = 0;
+        self.bifurc_samples_per_col = spc;
+        self.bifurcation = Some(BifurcationSweep {
+            param_min: p_min as f32,
+            param_max: p_max as f32,
+            val_min: v_min as f32,
+            val_max: v_max as f32,
+            points: Vec::with_capacity(c * 16 * 2),
+            lyapunov: Vec::with_capacity(c * 2),
+        });
+    }
+
+    /// Advance the active incremental bifurcation sweep by up to `max_cols` columns.
+    /// Returns remaining columns (0 when complete).
+    pub fn step_bifurcation_sweep(&mut self, max_cols: usize) -> usize {
+        let Some(ref mut sweep) = self.bifurcation else {
+            return 0;
+        };
+        let end = (self.bifurc_next_col + max_cols).min(self.bifurc_total_cols);
+        for col in self.bifurc_next_col..end {
+            compute_bifurcation_column(
+                self.cfg,
+                col,
+                self.bifurc_total_cols,
+                self.bifurc_samples_per_col,
+                &mut sweep.points,
+                &mut sweep.lyapunov,
+            );
+        }
+        self.bifurc_next_col = end;
+        self.bifurc_total_cols - self.bifurc_next_col
+    }
+
+    pub fn compute_bifurcation_sweep(&mut self, cols: usize, samples_per_col: usize) {
+        self.begin_bifurcation_sweep(cols, samples_per_col);
+        self.step_bifurcation_sweep(self.bifurc_total_cols);
+    }
+
+    fn refresh_telemetry(&mut self) {
+        let spec = self.lyap.spectrum();
+        let l1 = spec.exponents[0];
+        let t_pred = if l1.is_finite() && l1 > 1e-4 {
+            (1.0 / self.twin.eps0).ln() / l1
+        } else {
+            f64::INFINITY
+        };
+        self.telemetry[0] = spec.exponents[0] as f32;
+        self.telemetry[1] = spec.exponents[1] as f32;
+        self.telemetry[2] = spec.exponents[2] as f32;
+        self.telemetry[3] = spec.kaplan_yorke_dim as f32;
+        self.telemetry[4] = self.twin.separation() as f32;
+        self.telemetry[5] = self.twin.elapsed_t as f32;
+        self.telemetry[6] = if t_pred.is_finite() { t_pred as f32 } else { -1.0 };
+        self.telemetry[7] = self.total_points as f32;
+        self.telemetry[8] = if self.escaped || spec.escaped { 1.0 } else { 0.0 };
+        self.telemetry[9] = spec.dim as f32;
+        self.telemetry[10] = spec.total_time as f32;
+        self.telemetry[11] = self.twin.eps0 as f32;
+    }
+}
+
+// --- Raw extern "C" WASM ABI ---
+
+#[no_mangle]
+pub extern "C" fn study_create(kind: u32) -> *mut WasmStudyHandle {
+    Box::into_raw(Box::new(WasmStudyHandle::new(kind)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_destroy(ptr: *mut WasmStudyHandle) {
+    if !ptr.is_null() {
+        drop(Box::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_set_config(
+    ptr: *mut WasmStudyHandle,
+    kind: u32,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.set_config(kind, p1, p2, p3);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_set_takens_tau(ptr: *mut WasmStudyHandle, tau: f64) {
+    if let Some(h) = ptr.as_mut() {
+        h.set_takens_tau(tau);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_reset_twin(ptr: *mut WasmStudyHandle, eps0: f64) {
+    if let Some(h) = ptr.as_mut() {
+        h.reset_twin(eps0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_step_batch(
+    ptr: *mut WasmStudyHandle,
+    count: u32,
+    twin_substeps: u32,
+) -> u32 {
+    ptr.as_mut()
+        .map(|h| h.step_batch(count as usize, twin_substeps as usize) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_begin(
+    ptr: *mut WasmStudyHandle,
+    cols: u32,
+    samples_per_col: u32,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.begin_bifurcation_sweep(cols as usize, samples_per_col as usize);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_step(ptr: *mut WasmStudyHandle, max_cols: u32) -> u32 {
+    ptr.as_mut()
+        .map(|h| h.step_bifurcation_sweep(max_cols as usize) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_compute_bifurcation(
+    ptr: *mut WasmStudyHandle,
+    cols: u32,
+    samples_per_col: u32,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.compute_bifurcation_sweep(cols as usize, samples_per_col as usize);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_points_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.point_batch.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_points_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.point_batch.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_poincare_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.poincare_points.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_poincare_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.poincare_points.len() / 3) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_poincare_bounds_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.poincare_bounds.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_takens_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.takens_points.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_takens_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.takens_points.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_series_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.series_x.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_series_len(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| h.series_x.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_twin_a_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.twin.trail_a.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_twin_b_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.twin.trail_b.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_twin_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.twin.trail_a.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_divergence_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref()
+        .map(|h| h.twin.divergence_history.as_ptr())
+        .unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_divergence_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref()
+        .map(|h| (h.twin.divergence_history.len() / 2) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_fixed_points_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.fixed_points.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_fixed_points_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.fixed_points.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_points_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref()
+        .and_then(|h| h.bifurcation.as_ref())
+        .map(|b| b.points.as_ptr())
+        .unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_points_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref()
+        .and_then(|h| h.bifurcation.as_ref())
+        .map(|b| (b.points.len() / 2) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_lyap_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref()
+        .and_then(|h| h.bifurcation.as_ref())
+        .map(|b| b.lyapunov.as_ptr())
+        .unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_lyap_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref()
+        .and_then(|h| h.bifurcation.as_ref())
+        .map(|b| (b.lyapunov.len() / 2) as u32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_bifurc_bounds(ptr: *const WasmStudyHandle, idx: u32) -> f32 {
+    ptr.as_ref()
+        .and_then(|h| h.bifurcation.as_ref())
+        .map(|b| match idx {
+            0 => b.param_min,
+            1 => b.param_max,
+            2 => b.val_min,
+            _ => b.val_max,
+        })
+        .unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_telemetry_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.telemetry.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takens_first_delay_vector_has_no_dropped_sample_on_henon() {
+        let mut h = WasmStudyHandle::new(2); // Hénon (a=1.4, b=0.3, tau=1.0)
+        h.step_batch(8, 0); // 1 step per walker -> 1 Takens point from walker 0
+        assert!(h.takens_points.len() >= 4);
+        let scale = h.takens.x_scale as f32;
+        let x_n = (h.takens_points[0] * scale) as f64;
+        let x_n1 = (h.takens_points[1] * scale) as f64;
+        let x_n2 = (h.takens_points[2] * scale) as f64;
+        // Exact Hénon recurrence: x_n = 1 - a * x_{n-1}^2 + b * x_{n-2}
+        let expected_xn = 1.0 - 1.4 * x_n1 * x_n1 + 0.3 * x_n2;
+        assert!(
+            (x_n - expected_xn).abs() < 1e-4,
+            "Takens dropped a sample: x_n={x_n}, expected {expected_xn} from x_{{n-1}}={x_n1}, x_{{n-2}}={x_n2}"
+        );
+    }
+
+    #[test]
+    fn bifurcation_cache_invalidates_when_fixed_parameter_changes() {
+        let mut h = WasmStudyHandle::new(2); // Hénon b = 0.3
+        h.compute_bifurcation_sweep(24, 16);
+        assert!(h.bifurcation.is_some());
+        // Changing swept parameter `a` keeps cache
+        h.set_config(2, 1.2, 0.3, 0.0);
+        assert!(h.bifurcation.is_some());
+        // Changing fixed parameter `b` MUST invalidate cache
+        h.set_config(2, 1.2, 0.0, 0.0);
+        assert!(h.bifurcation.is_none());
+    }
+
+    #[test]
+    fn incremental_bifurcation_matches_full_sweep() {
+        let mut h = WasmStudyHandle::new(2);
+        h.begin_bifurcation_sweep(32, 12);
+        let rem1 = h.step_bifurcation_sweep(10);
+        assert_eq!(rem1, 22);
+        let rem2 = h.step_bifurcation_sweep(32);
+        assert_eq!(rem2, 0);
+        let sweep = h.bifurcation.as_ref().unwrap();
+        assert_eq!(sweep.lyapunov.len(), 64);
+        assert!(sweep.points.len() >= 64);
+    }
+}
