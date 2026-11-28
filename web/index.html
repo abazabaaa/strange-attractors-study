@@ -13,26 +13,134 @@
           <h1>Strange Attractors Study</h1>
           <span id="backend-badge" class="badge">WebGPU HDR</span>
         </div>
+
         <div class="switcher" role="tablist" aria-label="Attractor selector">
           <button class="tab active" data-kind="0">Lorenz (1963)</button>
           <button class="tab" data-kind="1">Rössler (1976)</button>
           <button class="tab" data-kind="2">Hénon (1976)</button>
         </div>
+
         <div class="top-stats">
-          <span id="stat-points">0 pts</span>
+          <span id="stat-points">0.00M pts</span>
           <span id="stat-lyap">λ₁ = —</span>
           <span id="stat-dky">D_KY = —</span>
         </div>
       </header>
-      <main class="stage-shell">
-        <div id="viewport" class="viewport">
-          <canvas id="gpu-canvas"></canvas>
-          <canvas id="overlay-canvas"></canvas>
-          <div class="viewport-hint">
-            Drag: orbit / pan · Right-drag or Shift-drag: pan · Scroll: zoom · Double-click: reset view
-          </div>
+
+      <nav class="lens-bar" aria-label="Go One Level Lower study lenses">
+        <span class="lens-prefix">STUDY LENS</span>
+        <div id="lens-buttons" class="lens-buttons"></div>
+        <div class="viewport-actions">
+          <button id="btn-mode-toggle" class="mini-btn" title="Toggle True Phase Space vs Takens Delay Embedding">
+            View: True Phase Space
+          </button>
+          <button id="btn-pause" class="mini-btn">Pause</button>
+          <button id="btn-reset-view" class="mini-btn">Reset View</button>
         </div>
-      </main>
+      </nav>
+
+      <div class="workbench">
+        <div class="main-col">
+          <div id="viewport" class="viewport">
+            <canvas id="gpu-canvas"></canvas>
+            <canvas id="overlay-canvas"></canvas>
+
+            <aside id="insight-card" class="insight-card">
+              <div class="insight-head">
+                <strong id="insight-title">Order in the Aggregate</strong>
+                <button id="insight-close" class="icon-btn" aria-label="Toggle insight">×</button>
+              </div>
+              <p id="insight-body"></p>
+            </aside>
+
+            <div class="viewport-hint">
+              Drag: orbit/pan · Right/Shift-drag: pan · Scroll: zoom · Double-click: reset
+            </div>
+          </div>
+
+          <section class="bottom-strip">
+            <div class="panel-box bif-box">
+              <canvas id="bifurcation-canvas"></canvas>
+            </div>
+            <div class="panel-box poincare-box">
+              <canvas id="poincare-canvas"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <aside class="inspector">
+          <section class="card">
+            <div class="card-head">
+              <h2>Equations & Parameters</h2>
+              <button id="btn-reset-params" class="link-btn">Reset Classic</button>
+            </div>
+            <div id="equations-box" class="equations"></div>
+            <div id="param-sliders" class="sliders"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Lyapunov Spectrum & Dimension</h2>
+              <span id="regime-badge" class="regime-badge chaos">Strange Attractor</span>
+            </div>
+            <div class="metric-grid">
+              <div class="metric">
+                <span class="metric-label">λ₁ (max)</span>
+                <span id="m-l1" class="metric-val">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">λ₂</span>
+                <span id="m-l2" class="metric-val">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">λ₃</span>
+                <span id="m-l3" class="metric-val">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">D_KY (fractal)</span>
+                <span id="m-dky" class="metric-val accent">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">∑λᵢ (dissipation)</span>
+                <span id="m-sum" class="metric-val">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">t_pred (horizon)</span>
+                <span id="m-tpred" class="metric-val gold">—</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Overlays & Twin Perturbation</h2>
+              <button id="btn-perturb" class="link-btn">Perturb ε₀ = 10⁻⁶</button>
+            </div>
+            <div class="toggle-row">
+              <label><input type="checkbox" id="chk-twins" /> Twins (A/B)</label>
+              <label><input type="checkbox" id="chk-fixed" checked /> Equilibria</label>
+              <label><input type="checkbox" id="chk-poincare" /> Poincaré Σ</label>
+            </div>
+            <div class="mini-plot">
+              <canvas id="divergence-canvas"></canvas>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Takens' Delay Embedding</h2>
+              <span id="tau-readout" class="mono-val">τ = 0.120</span>
+            </div>
+            <div class="slider-row">
+              <label for="tau-slider">Delay τ</label>
+              <input id="tau-slider" type="range" min="0.02" max="0.35" step="0.005" value="0.12" />
+            </div>
+            <div class="mini-plot">
+              <canvas id="takens-canvas"></canvas>
+            </div>
+          </section>
+        </aside>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
