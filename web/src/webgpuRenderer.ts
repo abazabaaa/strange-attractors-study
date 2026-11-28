@@ -260,9 +260,21 @@ export class WebGpuAttractorRenderer {
       throw new Error("Neither WebGPU nor 2D canvas context could be acquired");
     }
     this.ctx2d = ctx2d;
+    const prevProbeCount = this.probeCount;
     this.fallbackRing = new Float32Array(65_536 * 4);
-    this.ringHead = 0;
-    this.ringCount = 0;
+    if (prevProbeCount > 0) {
+      // Preserve live CPU probe samples across runtime GPU loss so a paused field never blanks!
+      this.fallbackRing.set(this.probeRing.subarray(0, prevProbeCount * 4), 0);
+      this.ringCount = prevProbeCount;
+      this.ringHead = prevProbeCount % 65_536;
+    } else {
+      this.ringHead = 0;
+      this.ringCount = 0;
+    }
+    this.visibleAccumPoints = 0;
+    this.width = 0;
+    this.height = 0;
+    this.needsClear = true;
     this.backend = "canvas2d";
     this.resize(
       this.cssW || this.canvas.clientWidth || 1280,
@@ -426,6 +438,10 @@ export class WebGpuAttractorRenderer {
 
   getRingPointCount(): number {
     return this.ringCount;
+  }
+
+  getProbeSamples(): { data: Float32Array; count: number } {
+    return { data: this.probeRing, count: this.probeCount };
   }
 
   render(points: Float32Array, opts: RenderOptions): void {

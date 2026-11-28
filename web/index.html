@@ -61,6 +61,13 @@
             <button id="btn-cantor-dive" class="floating-action hidden">
               ◎ Dive Into Cantor Layers
             </button>
+
+            <!-- Compact 3D Scientific Orientation Presets (Home / Top / Edge-On) -->
+            <div id="view-presets" class="view-presets" role="group" aria-label="Camera views">
+              <button class="preset-btn" data-preset="home" title="Default 3D view">Home</button>
+              <button class="preset-btn" data-preset="top" title="Overhead view">Top</button>
+              <button class="preset-btn" data-preset="edge" title="Edge-on 2.06D view">Edge</button>
+            </div>
           </div>
 
           <section id="bottom-strip" class="bottom-strip hidden">
@@ -72,6 +79,9 @@
             </div>
             <div id="poincare-box" class="panel-box poincare-box">
               <canvas id="poincare-canvas"></canvas>
+              <button id="btn-poincare-fit" class="panel-overlay-btn subtle" title="Fit section bounds">
+                Fit
+              </button>
             </div>
             <div id="takens-bottom-box" class="panel-box takens-bottom-box hidden">
               <canvas id="takens-bottom-canvas"></canvas>

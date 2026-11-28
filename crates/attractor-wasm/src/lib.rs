@@ -28,6 +28,7 @@ pub struct WasmStudyHandle {
     takens: TakensEmbedder,
     takens_tau: f64,
     takens_points: Vec<f32>,
+    takens_revision: u32,
     max_takens_points: usize,
     series_x: Vec<f32>,
     lyap: LyapunovEstimator,
@@ -53,6 +54,8 @@ pub struct WasmStudyHandle {
     takens_unfold_score: f32,
     view2d_cx: f64,
     view2d_cy: f64,
+    view2d_cull_cx: f64,
+    view2d_cull_cy: f64,
     view2d_half_w: f64,
     view2d_half_h: f64,
     view2d_active: bool,
@@ -73,6 +76,7 @@ impl WasmStudyHandle {
             takens: TakensEmbedder::new(&cfg, 4096),
             takens_tau: TakensEmbedder::default_tau(kind),
             takens_points: Vec::with_capacity(16_384 * 4),
+            takens_revision: 0,
             max_takens_points: 16_384,
             series_x: Vec::with_capacity(512),
             lyap: LyapunovEstimator::new(cfg),
@@ -98,6 +102,8 @@ impl WasmStudyHandle {
             takens_unfold_score: 0.0,
             view2d_cx: 0.0,
             view2d_cy: 0.0,
+            view2d_cull_cx: 0.0,
+            view2d_cull_cy: 0.0,
             view2d_half_w: 2.0,
             view2d_half_h: 2.0,
             view2d_active: false,
@@ -144,6 +150,7 @@ impl WasmStudyHandle {
     pub fn set_takens_tau(&mut self, tau: f64) {
         self.takens_tau = tau.max(self.dt);
         self.takens.rebuild_all(self.takens_tau, &mut self.takens_points);
+        self.takens_revision = self.takens_revision.wrapping_add(1);
         self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
         self.telemetry[14] = self.takens_unfold_score;
     }
@@ -155,20 +162,42 @@ impl WasmStudyHandle {
     }
 
     /// Set 2D deep-zoom camera center and half-extents (in normalized space).
-    /// For Hénon, coordinates are recentered in f64 before packing to f32 and
-    /// offscreen points are culled so deep fractal zoom preserves full precision
-    /// and never exhausts the GPU accumulation budget on offscreen hits.
+    /// Sets both packing origin and culling center to `(cx, cy)`.
     pub fn set_view_2d(&mut self, cx: f64, cy: f64, half_w: f64, half_h: f64) {
-        self.view2d_cx = cx;
-        self.view2d_cy = cy;
+        self.set_view_2d_split(cx, cy, cx, cy, half_w, half_h);
+    }
+
+    /// Set decoupled 2D packing origin `(origin_x, origin_y)` (matches persistent GPU ring origin)
+    /// and active viewport culling center `(cull_cx, cull_cy)` ± `(half_w, half_h)`.
+    /// This lets panning stream new points tightly into the live viewport WITHOUT clearing
+    /// or re-anchoring existing accumulated points in the 524k GPU ring buffer.
+    pub fn set_view_2d_split(
+        &mut self,
+        origin_x: f64,
+        origin_y: f64,
+        cull_cx: f64,
+        cull_cy: f64,
+        half_w: f64,
+        half_h: f64,
+    ) {
+        let was_active = self.view2d_active;
+        let origin_changed = !was_active
+            || (self.view2d_cx - origin_x).abs() > 1e-12
+            || (self.view2d_cy - origin_y).abs() > 1e-12;
+        self.view2d_cx = origin_x;
+        self.view2d_cy = origin_y;
+        self.view2d_cull_cx = cull_cx;
+        self.view2d_cull_cy = cull_cy;
         self.view2d_half_w = half_w.max(1e-7);
         self.view2d_half_h = half_h.max(1e-7);
         self.view2d_active = self.cfg.kind.is_discrete();
-        self.repack_fixed_points();
-        self.repack_hero_trail();
-        self.repack_hero_spark();
-        if self.cfg.kind.is_discrete() {
-            self.twin.set_view_offset_2d(cx, cy);
+        if origin_changed {
+            self.repack_fixed_points();
+            self.repack_hero_trail();
+            self.repack_hero_spark();
+            if self.cfg.kind.is_discrete() {
+                self.twin.set_view_offset_2d(origin_x, origin_y);
+            }
         }
     }
 
@@ -341,11 +370,13 @@ impl WasmStudyHandle {
                     let metric = self.cfg.point_metric(s);
                     if self.view2d_active && self.cfg.kind.is_discrete() {
                         let n = self.cfg.normalize_f64(s);
-                        let dx = n[0] - self.view2d_cx;
-                        let dy = n[1] - self.view2d_cy;
-                        if dx.abs() <= self.view2d_half_w * 1.08
-                            && dy.abs() <= self.view2d_half_h * 1.08
+                        let cull_dx = n[0] - self.view2d_cull_cx;
+                        let cull_dy = n[1] - self.view2d_cull_cy;
+                        if cull_dx.abs() <= self.view2d_half_w * 1.08
+                            && cull_dy.abs() <= self.view2d_half_h * 1.08
                         {
+                            let dx = n[0] - self.view2d_cx;
+                            let dy = n[1] - self.view2d_cy;
                             self.point_batch
                                 .extend_from_slice(&[dx as f32, dy as f32, 0.0, metric]);
                         }
@@ -394,6 +425,7 @@ impl WasmStudyHandle {
                 let excess = self.takens_points.len() - max_takens_f;
                 self.takens_points.drain(0..excess);
             }
+            self.takens_revision = self.takens_revision.wrapping_add(1);
             if self.hero_crossings_uv.len() > MAX_HERO_CROSSINGS {
                 let excess = self.hero_crossings_uv.len() - MAX_HERO_CROSSINGS;
                 self.hero_crossings_uv.drain(0..excess);
@@ -692,6 +724,11 @@ pub unsafe extern "C" fn study_takens_count(ptr: *const WasmStudyHandle) -> u32 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn study_takens_revision(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| h.takens_revision).unwrap_or(0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn study_series_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
     ptr.as_ref().map(|h| h.series_x.as_ptr()).unwrap_or(core::ptr::null())
 }
@@ -799,6 +836,21 @@ pub unsafe extern "C" fn study_set_view_2d(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn study_set_view_2d_split(
+    ptr: *mut WasmStudyHandle,
+    origin_x: f64,
+    origin_y: f64,
+    cull_cx: f64,
+    cull_cy: f64,
+    half_w: f64,
+    half_h: f64,
+) {
+    if let Some(h) = ptr.as_mut() {
+        h.set_view_2d_split(origin_x, origin_y, cull_cx, cull_cy, half_w, half_h);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn study_poincare_plane_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
     ptr.as_ref().map(|h| h.poincare_plane.as_ptr()).unwrap_or(core::ptr::null())
 }
@@ -868,5 +920,25 @@ mod tests {
         let sweep = h.bifurcation.as_ref().unwrap();
         assert_eq!(sweep.lyapunov.len(), 64);
         assert!(sweep.points.len() >= 64);
+    }
+
+    #[test]
+    fn split_2d_view_culls_around_panned_center_while_preserving_ring_origin() {
+        let mut h = WasmStudyHandle::new(2); // Classic Hénon
+        // Keep pack origin at (0, 0) while culling tightly around saddle H+ (0.4216, 0.1404)
+        let target_x = 0.4216;
+        let target_y = 0.1404;
+        let half = 0.05;
+        h.set_view_2d_split(0.0, 0.0, target_x, target_y, half, half);
+        h.step_batch(16_000, 0);
+        let count = h.point_batch.len() / 4;
+        assert!(count > 50, "expected culled points around panned target, got {count}");
+        for i in 0..count {
+            // Packed relative to origin (0, 0), so values sit near (target_x, target_y)
+            let px = h.point_batch[i * 4] as f64;
+            let py = h.point_batch[i * 4 + 1] as f64;
+            assert!((px - target_x).abs() <= half * 1.09);
+            assert!((py - target_y).abs() <= half * 1.09);
+        }
     }
 }
