@@ -1,0 +1,26 @@
+{
+  "name": "strange-attractors-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-wasm": "mkdir -p public/wasm && cp ../target/wasm32-unknown-unknown/release/attractor_wasm.wasm public/wasm/attractor_wasm.wasm",
+    "dev": "pnpm run sync-wasm && vite",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "pnpm run sync-wasm && tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@webgpu/types": "^0.1.50",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^3.1.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
