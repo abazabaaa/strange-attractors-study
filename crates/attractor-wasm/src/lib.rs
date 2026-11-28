@@ -5,12 +5,17 @@
 use attractor_core::bifurcation::{compute_bifurcation_column, sweep_range, BifurcationSweep};
 use attractor_core::integrator::{is_escaped, step_state};
 use attractor_core::lyapunov::{LyapunovEstimator, TwinTracker};
-use attractor_core::poincare::{detect_crossing, section_bounds, section_plane_corners};
+use attractor_core::poincare::{
+    detect_crossing, detect_crossing_full, estimate_orbit_period, section_bounds,
+    section_plane_corners,
+};
 use attractor_core::systems::{AttractorConfig, AttractorKind};
 use attractor_core::takens::TakensEmbedder;
 
-const TELEMETRY_LEN: usize = 13;
+const TELEMETRY_LEN: usize = 15;
 const CHAOS_LAMBDA_THRESHOLD: f64 = 0.015;
+const MAX_HERO_TRAIL: usize = 240;
+const MAX_HERO_CROSSINGS: usize = 64;
 
 pub struct WasmStudyHandle {
     cfg: AttractorConfig,
@@ -36,6 +41,15 @@ pub struct WasmStudyHandle {
     telemetry: [f32; TELEMETRY_LEN],
     poincare_bounds: [f32; 4],
     poincare_plane: [f32; 12],
+    hero_state: [f64; 3],
+    hero_trail_f64: Vec<[f64; 3]>,
+    hero_trail: Vec<f32>,
+    hero_crossings_uv: Vec<[f64; 2]>,
+    hero_spark_phys: Option<[f64; 3]>,
+    hero_spark: [f32; 6], // [norm_x, norm_y, norm_z, u, v, seq]
+    hero_spark_seq: u32,
+    detected_period: u32,
+    takens_unfold_score: f32,
     view2d_cx: f64,
     view2d_cy: f64,
     view2d_half_w: f64,
@@ -71,6 +85,15 @@ impl WasmStudyHandle {
             telemetry: [0.0; TELEMETRY_LEN],
             poincare_bounds: [0.0; 4],
             poincare_plane: [0.0; 12],
+            hero_state: cfg.initial_state(),
+            hero_trail_f64: Vec::with_capacity(MAX_HERO_TRAIL),
+            hero_trail: Vec::with_capacity(MAX_HERO_TRAIL * 4),
+            hero_crossings_uv: Vec::with_capacity(MAX_HERO_CROSSINGS),
+            hero_spark_phys: None,
+            hero_spark: [0.0; 6],
+            hero_spark_seq: 0,
+            detected_period: 0,
+            takens_unfold_score: 0.0,
             view2d_cx: 0.0,
             view2d_cy: 0.0,
             view2d_half_w: 2.0,
@@ -119,6 +142,8 @@ impl WasmStudyHandle {
     pub fn set_takens_tau(&mut self, tau: f64) {
         self.takens_tau = tau.max(self.dt);
         self.takens.rebuild_all(self.takens_tau, &mut self.takens_points);
+        self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
+        self.telemetry[14] = self.takens_unfold_score;
     }
 
     pub fn reset_twin(&mut self, eps0: f64) {
@@ -138,8 +163,43 @@ impl WasmStudyHandle {
         self.view2d_half_h = half_h.max(1e-7);
         self.view2d_active = self.cfg.kind.is_discrete();
         self.repack_fixed_points();
+        self.repack_hero_trail();
+        self.repack_hero_spark();
         if self.cfg.kind.is_discrete() {
             self.twin.set_view_offset_2d(cx, cy);
+        }
+    }
+
+    fn repack_hero_spark(&mut self) {
+        if let Some(phys) = self.hero_spark_phys {
+            let [cx, cy] = if self.view2d_active && self.cfg.kind.is_discrete() {
+                [self.view2d_cx, self.view2d_cy]
+            } else {
+                [0.0, 0.0]
+            };
+            let pn = self.cfg.normalize_f64(phys);
+            self.hero_spark[0] = (pn[0] - cx) as f32;
+            self.hero_spark[1] = (pn[1] - cy) as f32;
+            self.hero_spark[2] = pn[2] as f32;
+        }
+    }
+
+    fn repack_hero_trail(&mut self) {
+        self.hero_trail.clear();
+        let [cx, cy] = if self.view2d_active && self.cfg.kind.is_discrete() {
+            [self.view2d_cx, self.view2d_cy]
+        } else {
+            [0.0, 0.0]
+        };
+        for &s in &self.hero_trail_f64 {
+            let n = self.cfg.normalize_f64(s);
+            let m = self.cfg.point_metric(s);
+            self.hero_trail.extend_from_slice(&[
+                (n[0] - cx) as f32,
+                (n[1] - cy) as f32,
+                n[2] as f32,
+                m,
+            ]);
         }
     }
 
@@ -204,6 +264,22 @@ impl WasmStudyHandle {
 
         self.view2d_active = self.cfg.kind.is_discrete() && self.view2d_active;
         self.repack_fixed_points();
+
+        // Initialize single hero comet from settled walker 0 for visual storytelling,
+        // live synchronized 3D+2D Poincare piercing sparks, and single-trajectory period detection.
+        self.hero_trail_f64.clear();
+        self.hero_trail.clear();
+        self.hero_crossings_uv.clear();
+        self.hero_spark_phys = None;
+        self.hero_spark = [0.0; 6];
+        self.hero_spark_seq = 0;
+        self.detected_period = 0;
+        if let Some(&s0) = self.walkers.first() {
+            self.hero_state = s0;
+            self.hero_trail_f64.push(s0);
+        }
+        self.repack_hero_trail();
+        self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
 
         let b = section_bounds(&self.cfg);
         self.poincare_bounds = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
@@ -279,6 +355,9 @@ impl WasmStudyHandle {
                             self.takens_points
                                 .extend_from_slice(&[rec[0], rec[1], rec[2], metric]);
                         }
+                        if let Some(cross) = detect_crossing(&self.cfg, prev, s) {
+                            self.hero_crossings_uv.push([cross.u, cross.v]);
+                        }
                     }
                 }
                 self.walkers[w] = s;
@@ -298,9 +377,65 @@ impl WasmStudyHandle {
                 let excess = self.takens_points.len() - max_takens_f;
                 self.takens_points.drain(0..excess);
             }
+            if self.hero_crossings_uv.len() > MAX_HERO_CROSSINGS {
+                let excess = self.hero_crossings_uv.len() - MAX_HERO_CROSSINGS;
+                self.hero_crossings_uv.drain(0..excess);
+            }
 
             self.total_points += generated as u64;
             self.takens.recent_series(320, &mut self.series_x);
+            self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
+        }
+
+        // Advance smooth single hero comet for storytelling & synchronized 3D<->2D Poincare sparks
+        let hero_steps = if twin_substeps > 0 {
+            twin_substeps
+        } else if self.cfg.kind.is_discrete() {
+            1
+        } else {
+            4
+        };
+        if !self.escaped {
+            let [cx, cy] = if self.view2d_active && self.cfg.kind.is_discrete() {
+                [self.view2d_cx, self.view2d_cy]
+            } else {
+                [0.0, 0.0]
+            };
+            for _ in 0..hero_steps {
+                let prev = self.hero_state;
+                let next = step_state(&self.cfg, prev, self.dt);
+                if is_escaped(&self.cfg, next) {
+                    break;
+                }
+                self.hero_state = next;
+                self.hero_trail_f64.push(next);
+                let n = self.cfg.normalize_f64(next);
+                let m = self.cfg.point_metric(next);
+                self.hero_trail.extend_from_slice(&[
+                    (n[0] - cx) as f32,
+                    (n[1] - cy) as f32,
+                    n[2] as f32,
+                    m,
+                ]);
+                if let Some((cross, phys)) = detect_crossing_full(&self.cfg, prev, next) {
+                    let pn = self.cfg.normalize_f64(phys);
+                    self.hero_spark_phys = Some(phys);
+                    self.hero_spark_seq = self.hero_spark_seq.wrapping_add(1);
+                    self.hero_spark = [
+                        (pn[0] - cx) as f32,
+                        (pn[1] - cy) as f32,
+                        pn[2] as f32,
+                        cross.u as f32,
+                        cross.v as f32,
+                        self.hero_spark_seq as f32,
+                    ];
+                }
+            }
+            if self.hero_trail_f64.len() > MAX_HERO_TRAIL {
+                let excess = self.hero_trail_f64.len() - MAX_HERO_TRAIL;
+                self.hero_trail_f64.drain(0..excess);
+                self.hero_trail.drain(0..(excess * 4));
+            }
         }
 
         // Always allow Lyapunov refinement and twin divergence to advance even after
@@ -312,6 +447,18 @@ impl WasmStudyHandle {
 
         if !self.escaped && twin_substeps > 0 {
             self.twin.step(twin_substeps);
+        }
+
+        // Compute detected period gated by Lyapunov chaos check so chaotic orbits never false-positive
+        if !self.escaped {
+            let l1 = self.lyap.spectrum().exponents[0];
+            if l1.is_finite() && l1 > CHAOS_LAMBDA_THRESHOLD {
+                self.detected_period = 0;
+            } else {
+                let b = section_bounds(&self.cfg);
+                let max_tol = ((b[1] - b[0]).abs().max((b[3] - b[2]).abs())) * 0.008;
+                self.detected_period = estimate_orbit_period(&self.hero_crossings_uv, max_tol);
+            }
         }
 
         self.refresh_telemetry();
@@ -395,6 +542,8 @@ impl WasmStudyHandle {
         self.telemetry[10] = spec.total_time as f32;
         self.telemetry[11] = self.twin.eps0 as f32;
         self.telemetry[12] = if is_stationary { 1.0 } else { 0.0 };
+        self.telemetry[13] = self.detected_period as f32;
+        self.telemetry[14] = self.takens_unfold_score;
     }
 }
 
@@ -624,6 +773,21 @@ pub unsafe extern "C" fn study_set_view_2d(
 #[no_mangle]
 pub unsafe extern "C" fn study_poincare_plane_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
     ptr.as_ref().map(|h| h.poincare_plane.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_hero_trail_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.hero_trail.as_ptr()).unwrap_or(core::ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_hero_trail_count(ptr: *const WasmStudyHandle) -> u32 {
+    ptr.as_ref().map(|h| (h.hero_trail.len() / 4) as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn study_hero_spark_ptr(ptr: *const WasmStudyHandle) -> *const f32 {
+    ptr.as_ref().map(|h| h.hero_spark.as_ptr()).unwrap_or(core::ptr::null())
 }
 
 #[no_mangle]

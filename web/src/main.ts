@@ -96,11 +96,14 @@ async function boot(): Promise<void> {
   let takensMode = false;
   let paused = false;
   let clearNext = true;
+  let resetRingNext = true;
+  let lastView2dCx = 0;
+  let lastView2dCy = 0;
   let bifurcRemaining = 0;
   let bifurcDirty = true;
   let panelsDirty = true;
-  let cachedPhasePoints = new Float32Array(0);
   let lastTakensLen = -1;
+  const EMPTY_BATCH = new Float32Array(0);
 
   const sliderInputs: HTMLInputElement[] = [];
   const sliderReadouts: HTMLSpanElement[] = [];
@@ -109,6 +112,14 @@ async function boot(): Promise<void> {
     if (kind === 2 && !takensMode) {
       const rect = viewport.getBoundingClientRect();
       const aspect = rect.width / Math.max(rect.height, 1);
+      if (
+        Math.abs(camera.center2d[0] - lastView2dCx) > 1e-12 ||
+        Math.abs(camera.center2d[1] - lastView2dCy) > 1e-12
+      ) {
+        lastView2dCx = camera.center2d[0];
+        lastView2dCy = camera.center2d[1];
+        resetRingNext = true;
+      }
       wasm.setView2d(
         camera.center2d[0],
         camera.center2d[1],
@@ -128,9 +139,9 @@ async function boot(): Promise<void> {
     wasm.setConfig(kind, params[0], params[1], params[2]);
     wasm.setTakensTau(tau);
     syncView2d();
-    cachedPhasePoints = new Float32Array(0);
     lastTakensLen = -1;
     clearNext = true;
+    resetRingNext = true;
     panelsDirty = true;
     poincareDirty = true;
     if (resetBifurcation) {
@@ -204,6 +215,8 @@ async function boot(): Promise<void> {
     btnModeToggle.classList.toggle("active", takensMode);
     camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
     syncView2d();
+    lastTakensLen = -1;
+    resetRingNext = true;
     clearNext = true;
   }
 
@@ -389,18 +402,14 @@ async function boot(): Promise<void> {
     }
 
     const centered2d = kind === 2 && !takensMode;
-    const needDensity = !paused && (clearNext || !gpuRenderer.isConverged());
+    const needDensity = !paused && (clearNext || resetRingNext || !gpuRenderer.isConverged());
+    let steppedBatch = false;
 
     if (!paused) {
       const batch = needDensity || takensMode ? (kind === 2 ? 28000 : 18000) : 0;
       const twinSubsteps = chkTwins.checked ? (kind === 2 ? 1 : 4) : 0;
       wasm.stepBatch(batch, twinSubsteps);
-      if (batch > 0 && !takensMode) {
-        const fresh = wasm.getPointBatch();
-        if (fresh.length > 0) {
-          cachedPhasePoints = new Float32Array(fresh);
-        }
-      }
+      steppedBatch = batch > 0;
       panelsDirty = true;
       poincareDirty = true;
     }
@@ -411,7 +420,7 @@ async function boot(): Promise<void> {
 
     if (takensMode) {
       const takensPts = wasm.getTakensPoints();
-      if (clearNext || (!paused && takensPts.length !== lastTakensLen)) {
+      if (clearNext || resetRingNext || (!paused && takensPts.length !== lastTakensLen)) {
         gpuRenderer.render(takensPts, {
           mvp,
           paletteId: kind,
@@ -419,26 +428,34 @@ async function boot(): Promise<void> {
           gamma: 0.92,
           densityScale: kind === 2 ? 1.8 : 1.0,
           clearAccum: true,
+          resetRing: true,
+          depthCue: true,
         });
         lastTakensLen = takensPts.length;
         clearNext = false;
+        resetRingNext = false;
       }
-    } else if (needDensity || clearNext) {
-      const livePts = wasm.getPointBatch();
-      // When paused (or converged then Reset View), reproject cached points instead of blanking
-      const ptsToDraw = livePts.length > 0 ? livePts : cachedPhasePoints;
-      gpuRenderer.render(ptsToDraw, {
+    } else if (needDensity || clearNext || resetRingNext) {
+      // Only upload newly stepped samples; pass EMPTY_BATCH on paused/orbit reprojection
+      // so the 524k GPU ring buffer is never overwritten with duplicate batches!
+      const ptsToUpload = steppedBatch ? wasm.getPointBatch() : EMPTY_BATCH;
+      gpuRenderer.render(ptsToUpload, {
         mvp,
         paletteId: kind,
-        exposure: 1.35,
+        exposure: 1.38,
         gamma: 0.92,
-        densityScale: kind === 2 ? 1.8 : 1.0,
+        densityScale: kind === 2 ? 1.85 : 1.05,
         clearAccum: clearNext,
+        resetRing: resetRingNext,
+        depthCue: !centered2d,
       });
       clearNext = false;
+      resetRingNext = false;
     }
 
     const twins = wasm.getTwinTrails();
+    const hero = wasm.getHeroTrail();
+    const heroSpark = wasm.getHeroSpark();
     overlay.render({
       kind,
       mvp,
@@ -453,6 +470,10 @@ async function boot(): Promise<void> {
       fixedPoints: wasm.getFixedPoints(),
       poincarePlane: wasm.getPoincarePlane(),
       params,
+      heroTrail: hero.points,
+      heroCount: hero.count,
+      showHero: chkPoincare.checked && !chkTwins.checked,
+      heroSpark,
     });
 
     const tel = wasm.getTelemetry();
@@ -465,7 +486,7 @@ async function boot(): Promise<void> {
     }
 
     if (poincareDirty && (frameCounter % 3 === 0 || paused)) {
-      poincarePanel.render(kind, wasm.getPoincarePoints(), wasm.getPoincareBounds());
+      poincarePanel.render(kind, wasm.getPoincarePoints(), wasm.getPoincareBounds(), heroSpark);
       poincareDirty = false;
     }
 
