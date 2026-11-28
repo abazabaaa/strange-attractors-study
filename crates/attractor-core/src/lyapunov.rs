@@ -410,6 +410,20 @@ impl TwinTracker {
         }
         // Decimate by 2x instead of draining the front so t = 0 through t_pred
         // always remain visible alongside the chaotic saturation plateau!
+        if self.max_history == 0 {
+            self.divergence_history.clear();
+            return;
+        }
+        if self.max_history == 1 {
+            if self.divergence_history.len() > 2 {
+                let len = self.divergence_history.len();
+                let t = self.divergence_history[len - 2];
+                let d = self.divergence_history[len - 1];
+                self.divergence_history.clear();
+                self.divergence_history.extend_from_slice(&[t, d]);
+            }
+            return;
+        }
         let max_hist_f = self.max_history * 2;
         while self.divergence_history.len() > max_hist_f {
             let pairs = self.divergence_history.len() / 2;
@@ -418,7 +432,7 @@ impl TwinTracker {
                 decimated.push(self.divergence_history[i * 2]);
                 decimated.push(self.divergence_history[i * 2 + 1]);
             }
-            if pairs % 2 == 0 && pairs >= 2 {
+            if pairs % 2 == 0 && pairs >= 2 && decimated.len() + 2 <= max_hist_f {
                 let last = (pairs - 1) * 2;
                 decimated.push(self.divergence_history[last]);
                 decimated.push(self.divergence_history[last + 1]);

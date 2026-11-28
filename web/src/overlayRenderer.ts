@@ -6,7 +6,7 @@
 // - Orientation axis triad derived purely from camera rotation (never clips at close zoom)
 
 import { StudyCamera } from "./camera";
-import { AttractorKind } from "./wasmBridge";
+import { AttractorKind, HeroSpark } from "./wasmBridge";
 
 export interface OverlayState {
   kind: AttractorKind;
@@ -22,6 +22,10 @@ export interface OverlayState {
   fixedPoints: Float32Array;
   poincarePlane: Float32Array;
   params: [number, number, number];
+  heroTrail?: Float32Array;
+  heroCount?: number;
+  showHero?: boolean;
+  heroSpark?: HeroSpark;
 }
 
 const FIXED_POINT_LABELS: Record<AttractorKind, string[]> = {
@@ -36,6 +40,9 @@ export class OverlayRenderer {
   private cssW = 1;
   private cssH = 1;
   private dpr = 1;
+  private lastSparkSeq = 0;
+  private sparkAge = 1;
+  private sparkPos: [number, number, number] = [0, 0, 0];
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -76,6 +83,35 @@ export class OverlayRenderer {
       this.drawFixedPoints(kind, state.fixedPoints, mvp, camera);
     }
 
+    // Track synchronized 3D Poincare piercing spark ripple
+    if (state.heroSpark && state.heroSpark.seq > 0) {
+      if (state.heroSpark.seq !== this.lastSparkSeq) {
+        this.lastSparkSeq = state.heroSpark.seq;
+        this.sparkAge = 0;
+      }
+      this.sparkPos = [state.heroSpark.normX, state.heroSpark.normY, state.heroSpark.normZ];
+      if (this.sparkAge < 1) {
+        this.sparkAge = Math.min(1, this.sparkAge + 0.045);
+        if (state.showPoincarePlane && !state.takensMode) {
+          this.drawPoincareSpark(this.sparkPos, this.sparkAge, mvp, camera);
+        }
+      }
+    }
+
+    if (
+      state.showHero &&
+      !state.takensMode &&
+      state.heroTrail &&
+      state.heroCount &&
+      state.heroCount > 1
+    ) {
+      if (kind === 2) {
+        this.drawDiscreteTwinMarkers(state.heroTrail, state.heroCount, "#ffd56b", "#ffffff", mvp, camera);
+      } else {
+        this.drawTwinTrail(state.heroTrail, state.heroCount, "#7df4ff", "#ffffff", mvp, camera);
+      }
+    }
+
     if (state.showTwins && !state.takensMode && state.twinCount > 1) {
       if (kind === 2) {
         // Discrete map: draw fading iterate markers (never misleading chords across empty space)
@@ -88,6 +124,31 @@ export class OverlayRenderer {
     }
 
     this.drawAxisTriad(camera, state.takensMode, kind === 2 && !state.takensMode);
+  }
+
+  private drawPoincareSpark(
+    pos: [number, number, number],
+    age: number,
+    mvp: Float32Array,
+    camera: StudyCamera
+  ): void {
+    const screen = camera.projectToScreen(pos, mvp, this.cssW, this.cssH);
+    if (!screen) return;
+    const [sx, sy] = screen;
+    const ctx = this.ctx;
+    const alpha = Math.max(0, 1 - age);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sx, sy, 4 + age * 22, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255, 224, 102, ${(alpha * 0.95).toFixed(3)})`;
+    ctx.lineWidth = 2.0 * alpha + 0.6;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.2 * alpha + 1.2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 250, 220, ${alpha.toFixed(3)})`;
+    ctx.fill();
+    ctx.restore();
   }
 
   private drawPoincarePlane(

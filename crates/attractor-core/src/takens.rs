@@ -145,7 +145,6 @@ impl TakensEmbedder {
             return 0.0;
         }
         let available = self.count - min_samples;
-        let stride = (available / 512).max(1);
         let cap = self.ring.len();
         let newest = (self.head + cap - 1) % cap;
 
@@ -158,39 +157,31 @@ impl TakensEmbedder {
             self.ring[p0] * (1.0 - frac) + self.ring[p1] * frac
         };
 
-        let mut pts: Vec<[f64; 3]> = Vec::with_capacity(512);
+        // Accumulate covariance over ALL available delay vectors (stride 1, no aliasing on periodic orbits)
+        let n_use = available.min(4096);
         let mut mean = [0.0; 3];
-        let mut idx = 0usize;
-        while idx < available {
+        let mut sum_sq = [[0.0_f64; 3]; 3];
+        for idx in 0..n_use {
             let l0 = idx as f64;
             let v = [sample_at(l0), sample_at(l0 + lag), sample_at(l0 + 2.0 * lag)];
-            mean[0] += v[0];
-            mean[1] += v[1];
-            mean[2] += v[2];
-            pts.push(v);
-            idx += stride;
-        }
-        let n = pts.len() as f64;
-        if n < 16.0 {
-            return 0.0;
-        }
-        mean[0] /= n;
-        mean[1] /= n;
-        mean[2] /= n;
-
-        // 3x3 symmetric covariance matrix
-        let mut c = [[0.0_f64; 3]; 3];
-        for p in &pts {
-            let d = [p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]];
             for i in 0..3 {
+                mean[i] += v[i];
                 for j in 0..3 {
-                    c[i][j] += d[i] * d[j];
+                    sum_sq[i][j] += v[i] * v[j];
                 }
             }
         }
+        let n = n_use as f64;
+        if n < 16.0 {
+            return 0.0;
+        }
+        for i in 0..3 {
+            mean[i] /= n;
+        }
+        let mut c = [[0.0_f64; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
-                c[i][j] /= n;
+                c[i][j] = (sum_sq[i][j] / n) - mean[i] * mean[j];
             }
         }
 

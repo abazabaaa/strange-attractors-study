@@ -271,13 +271,25 @@ mod tests {
 
     #[test]
     fn twin_decimation_preserves_initial_t0_and_period_detector_finds_rossler_period3_window() {
-        // 1. TwinTracker 2x decimation preserves t=0 even past max_history
+        // 1. TwinTracker 2x decimation preserves t=0 even past max_history AND handles capacity 0/1 safely
         let cfg = AttractorConfig::lorenz_classic();
+        let mut twin0 = TwinTracker::new(cfg, 1e-6, 16, 0);
+        twin0.step(50);
+        assert_eq!(twin0.divergence_history.len(), 0);
+
+        let mut twin1 = TwinTracker::new(cfg, 1e-6, 16, 1);
+        twin1.step(50);
+        assert_eq!(twin1.divergence_history.len(), 2);
+
         let mut twin = TwinTracker::new(cfg, 1e-6, 128, 128);
         twin.step(2000);
         assert!(twin.divergence_history.len() <= 256);
         assert!((twin.divergence_history[0] - 0.0).abs() < 1e-6);
         assert!(twin.divergence_history[1] < -5.5);
+        // Verify timestamps remain strictly monotonic after repeated decimations
+        for pair in twin.divergence_history.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!(pair[1][0] > pair[0][0], "Timestamps must be strictly increasing");
+        }
 
         // 2. Period detector finds the Period-3 island inside Rössler chaos (c ~ 5.29)
         let mut rcfg = AttractorConfig::rossler_classic();

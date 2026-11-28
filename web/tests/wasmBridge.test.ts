@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { StudyCamera } from "../src/camera";
 import { StudyWasmBridge } from "../src/wasmBridge";
+import { countVisibleInFrustum } from "../src/webgpuRenderer";
 
 const WASM_PATH = resolve(__dirname, "../public/wasm/attractor_wasm.wasm");
 
@@ -157,6 +158,50 @@ describe("StudyWasmBridge (real WASM binary)", () => {
       const tel = bridge.getTelemetry();
       expect(tel.detectedPeriod).toBe(expectedPeriod);
     }
+
+    // Regressions from Codex review:
+    // 1. Henon a=0.99, b=0.35 -> exact Period-8 (must NOT false-match Period-4!)
+    bridge.setConfig(2, 0.99, 0.35, 0);
+    for (let i = 0; i < 6; i++) bridge.stepBatch(8000, 1);
+    expect(bridge.getTelemetry().detectedPeriod).toBe(8);
+
+    // 2. Henon a=1.06, b=0.30 -> chaotic (lambda1 > 0 -> must report period 0!)
+    bridge.setConfig(2, 1.06, 0.30, 0);
+    for (let i = 0; i < 8; i++) bridge.stepBatch(8000, 1);
+    expect(bridge.getTelemetry().detectedPeriod).toBe(0);
+
+    // 3. Henon a=1.23, b=0.30, tau=1 (period-7 orbit) -> Takens unfolding score must NOT alias to ~0!
+    bridge.setConfig(2, 1.23, 0.30, 0);
+    bridge.setTakensTau(1.0);
+    for (let i = 0; i < 4; i++) bridge.stepBatch(8000, 1);
+    expect(bridge.getTelemetry().takensUnfoldScore).toBeGreaterThan(0.5);
+
+    // 4. Paused Henon recenter must shift heroSpark by exact (-dx, -dy) identically to heroTrail!
+    bridge.setConfig(2, 1.4, 0.3, 0);
+    bridge.setView2d(0, 0, 2, 2);
+    bridge.stepBatch(1000, 4);
+    const spark0 = bridge.getHeroSpark();
+    const trail0 = bridge.getHeroTrail();
+    const headX0 = trail0.points[(trail0.count - 1) * 4];
+    const headY0 = trail0.points[(trail0.count - 1) * 4 + 1];
+    bridge.setView2d(0.4, -0.2, 2, 2);
+    const spark1 = bridge.getHeroSpark();
+    const trail1 = bridge.getHeroTrail();
+    const headX1 = trail1.points[(trail1.count - 1) * 4];
+    const headY1 = trail1.points[(trail1.count - 1) * 4 + 1];
+    expect(Math.abs(spark1.normX - (spark0.normX - 0.4))).toBeLessThan(1e-4);
+    expect(Math.abs(spark1.normY - (spark0.normY + 0.2))).toBeLessThan(1e-4);
+    expect(Math.abs(headX1 - (headX0 - 0.4))).toBeLessThan(1e-4);
+    expect(Math.abs(headY1 - (headY0 + 0.2))).toBeLessThan(1e-4);
+
+    // 5. Frustum visibility counter returns 0 when all points are outside the camera frustum
+    const cam = new StudyCamera();
+    cam.reset("3d");
+    cam.target = [100, 100, 100]; // move frustum completely away from origin
+    const offscreenMvp = cam.buildMatrix(16 / 9);
+    const samplePts = new Float32Array([0, 0, 0, 0.5, 0.2, -0.2, 0.1, 0.5]);
+    expect(countVisibleInFrustum(samplePts, 2, offscreenMvp)).toBe(0);
+
     bridge.dispose();
   });
 });

@@ -2,7 +2,7 @@
 // Synchronized with the live attractor's oriented section crossings.
 
 import { ATTRACTORS } from "../studyConfig";
-import { AttractorKind } from "../wasmBridge";
+import { AttractorKind, HeroSpark } from "../wasmBridge";
 
 const PAD_L = 36;
 const PAD_R = 12;
@@ -22,6 +22,8 @@ export class PoincarePanel {
   private lastX = 0;
   private lastY = 0;
   private lastBounds: [number, number, number, number] = [-1, 1, -1, 1];
+  private lastSparkSeq = 0;
+  private sparkAge = 1;
   private onViewChange?: () => void;
 
   constructor(canvas: HTMLCanvasElement, onViewChange?: () => void) {
@@ -105,7 +107,8 @@ export class PoincarePanel {
   render(
     kind: AttractorKind,
     points: Float32Array,
-    bounds: [number, number, number, number]
+    bounds: [number, number, number, number],
+    heroSpark?: HeroSpark
   ): void {
     // Auto-expand nominal bounds if actual crossings extend outside (e.g. Henon b = 0.45)
     let effUMin = bounds[0];
@@ -173,6 +176,29 @@ export class PoincarePanel {
       const hue = kind === 0 ? 210 - m * 190 : kind === 1 ? 235 - m * 195 : 265 - m * 210;
       ctx.fillStyle = `hsla(${hue.toFixed(0)}, 90%, 66%, 0.72)`;
       ctx.fillRect(sx - 0.8, sy - 0.8, 1.7, 1.7);
+    }
+
+    // Synchronized golden ripple spark matching the 3D Poincare plane piercing
+    if (heroSpark && heroSpark.seq > 0) {
+      if (heroSpark.seq !== this.lastSparkSeq) {
+        this.lastSparkSeq = heroSpark.seq;
+        this.sparkAge = 0;
+      }
+      if (this.sparkAge < 1) {
+        this.sparkAge = Math.min(1, this.sparkAge + 0.08);
+        const sx = PAD_L + ((heroSpark.u - uMin) / uSpan) * plotW;
+        const sy = PAD_T + (1 - (heroSpark.v - vMin) / vSpan) * plotH;
+        const alpha = Math.max(0, 1 - this.sparkAge);
+        ctx.beginPath();
+        ctx.arc(sx, sy, 3 + this.sparkAge * 14, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255, 224, 102, ${(alpha * 0.95).toFixed(3)})`;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255, 250, 220, ${alpha.toFixed(3)})`;
+        ctx.fill();
+      }
     }
     ctx.restore();
 

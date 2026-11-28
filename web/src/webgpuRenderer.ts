@@ -11,10 +11,36 @@ import tonemapWgsl from "./shaders/tonemap.wgsl?raw";
 
 const RING_CAPACITY = 524_288; // 8 MiB persistent GPU point ring buffer
 const MAX_POINTS_PER_UPLOAD = 65_536;
+const PROBE_RING_CAPACITY = 4_096;
 const MAX_BACKING_W = 2560;
 const MAX_BACKING_H = 1440;
 const TARGET_VISIBLE_POINTS = 3_500_000;
 const SUBPIXEL_WEIGHT_SCALE = 256;
+
+/** Pure frustum visibility counter matching splat.wgsl NDC clip bounds [-1,1] x [-1,1] x [0,1]. */
+export function countVisibleInFrustum(
+  points: Float32Array,
+  count: number,
+  mvp: Float32Array
+): number {
+  let visible = 0;
+  for (let i = 0; i < count; i++) {
+    const o = i * 4;
+    const px = points[o];
+    const py = points[o + 1];
+    const pz = points[o + 2];
+    const x = mvp[0] * px + mvp[4] * py + mvp[8] * pz + mvp[12];
+    const y = mvp[1] * px + mvp[5] * py + mvp[9] * pz + mvp[13];
+    const z = mvp[2] * px + mvp[6] * py + mvp[10] * pz + mvp[14];
+    const w = mvp[3] * px + mvp[7] * py + mvp[11] * pz + mvp[15];
+    if (w <= 1e-5 || z < 0 || z > w) continue;
+    const ndcX = x / w;
+    const ndcY = y / w;
+    if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1) continue;
+    visible++;
+  }
+  return visible;
+}
 
 export interface RenderOptions {
   mvp: Float32Array;
@@ -76,6 +102,10 @@ export class WebGpuAttractorRenderer {
   private ringHead = 0;
   private ringCount = 0;
   private fallbackRing: Float32Array | null = null;
+  // Compact 4,096-point probe ring to measure in-frustum visible fraction without GPU readback
+  private readonly probeRing = new Float32Array(PROBE_RING_CAPACITY * 4);
+  private probeHead = 0;
+  private probeCount = 0;
 
   // Pre-allocated uniform staging buffers (zero per-frame GC)
   private readonly splatUniformBufData = new ArrayBuffer(96);
@@ -360,8 +390,25 @@ export class WebGpuAttractorRenderer {
   resetRing(): void {
     this.ringHead = 0;
     this.ringCount = 0;
+    this.probeHead = 0;
+    this.probeCount = 0;
     this.needsClear = true;
     this.visibleAccumPoints = 0;
+  }
+
+  private recordProbeSamples(points: Float32Array, uploadCount: number): void {
+    if (uploadCount <= 0) return;
+    const stride = Math.max(1, Math.floor(uploadCount / 256));
+    for (let i = 0; i < uploadCount; i += stride) {
+      const dst = this.probeHead * 4;
+      const src = i * 4;
+      this.probeRing[dst] = points[src];
+      this.probeRing[dst + 1] = points[src + 1];
+      this.probeRing[dst + 2] = points[src + 2];
+      this.probeRing[dst + 3] = points[src + 3];
+      this.probeHead = (this.probeHead + 1) % PROBE_RING_CAPACITY;
+      if (this.probeCount < PROBE_RING_CAPACITY) this.probeCount++;
+    }
   }
 
   invalidate(): void {
@@ -385,6 +432,8 @@ export class WebGpuAttractorRenderer {
     if (opts.resetRing) {
       this.ringHead = 0;
       this.ringCount = 0;
+      this.probeHead = 0;
+      this.probeCount = 0;
     }
     const doClear = opts.clearAccum || opts.resetRing || this.needsClear;
     this.needsClear = false;
@@ -395,6 +444,10 @@ export class WebGpuAttractorRenderer {
     const uploadCount = Math.min(Math.floor(points.length / 4), MAX_POINTS_PER_UPLOAD);
     if (!doClear && this.visibleAccumPoints >= TARGET_VISIBLE_POINTS) {
       return;
+    }
+
+    if (uploadCount > 0) {
+      this.recordProbeSamples(points, uploadCount);
     }
 
     if (this.backend === "canvas2d") {
@@ -453,7 +506,15 @@ export class WebGpuAttractorRenderer {
     // (zero flicker 60 FPS orbits!). When stationary: incrementally splat only the new slice.
     const dispatchStart = doClear ? 0 : writeStart;
     const dispatchCount = doClear ? this.ringCount : uploadCount;
-    this.visibleAccumPoints += dispatchCount;
+    if (doClear) {
+      const ratio =
+        this.probeCount > 0
+          ? countVisibleInFrustum(this.probeRing, this.probeCount, opts.mvp) / this.probeCount
+          : 0;
+      this.visibleAccumPoints = Math.round(dispatchCount * ratio);
+    } else if (uploadCount > 0) {
+      this.visibleAccumPoints += countVisibleInFrustum(points, uploadCount, opts.mvp);
+    }
 
     this.splatUniformF32.set(opts.mvp, 0);
     this.splatUniformF32[16] = this.width;
