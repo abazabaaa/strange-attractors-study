@@ -441,6 +441,12 @@ body,
   gap: 12px;
   background: rgba(17, 26, 46, 0.9);
   border-top: 1px solid var(--border);
+  transition: box-shadow 200ms ease, border-color 200ms ease;
+}
+
+.tau-dock.highlight-glow {
+  border-top-color: rgba(255, 213, 107, 0.8);
+  box-shadow: inset 0 0 16px rgba(255, 213, 107, 0.24);
 }
 
 .tau-tag {

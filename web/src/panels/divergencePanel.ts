@@ -104,7 +104,8 @@ export class DivergencePanel {
 
       ctx.font = "600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = "#ff5c7c";
-      ctx.fillText(`t_pred ${tel.tPredHorizon.toFixed(1)}`, Math.min(hx + 3, PAD_L + plotW - 56), PAD_T + 10);
+      // Place t_pred callout in the clean space near the bottom of the horizon line (below saturation plateau)
+      ctx.fillText(`t_pred ${tel.tPredHorizon.toFixed(1)}`, Math.min(hx + 4, PAD_L + plotW - 58), PAD_T + plotH - 6);
     }
 
     // Measured log10|Delta x(t)| curve
