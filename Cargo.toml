@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/attractor-core",
+    "crates/attractor-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/abazabaaa/strange-attractors-study"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

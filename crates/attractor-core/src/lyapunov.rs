@@ -1,0 +1,293 @@
+//! Benettin (1980) Gram-Schmidt QR Lyapunov spectrum, Kaplan–Yorke fractal
+//! dimension, and twin-trajectory exponential divergence tracker.
+
+use crate::integrator::{is_escaped, step_state, step_state_and_tangent};
+use crate::systems::AttractorConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LyapunovSpectrum {
+    /// Exponents sorted descending (for 2D Hénon, exponents[2] is 0.0).
+    pub exponents: [f64; 3],
+    pub dim: usize,
+    pub kaplan_yorke_dim: f64,
+    pub total_time: f64,
+    pub escaped: bool,
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Modified Gram-Schmidt orthonormalization of the first `dim` columns of `q`.
+/// Returns the column norms before normalization.
+#[inline]
+pub fn gram_schmidt(q: &mut [[f64; 3]; 3], dim: usize) -> [f64; 3] {
+    let mut norms = [1.0; 3];
+    for i in 0..dim {
+        for j in 0..i {
+            let proj = dot3(q[i], q[j]);
+            q[i][0] -= proj * q[j][0];
+            q[i][1] -= proj * q[j][1];
+            q[i][2] -= proj * q[j][2];
+        }
+        let n = norm3(q[i]);
+        norms[i] = n;
+        if n > 1e-300 && n.is_finite() {
+            let inv = 1.0 / n;
+            q[i][0] *= inv;
+            q[i][1] *= inv;
+            q[i][2] *= inv;
+        } else {
+            // Re-seed orthogonal basis vector if collapsed
+            q[i] = [0.0; 3];
+            q[i][i] = 1.0;
+        }
+    }
+    norms
+}
+
+/// Compute Kaplan–Yorke (Lyapunov) fractal dimension from descending exponents.
+pub fn kaplan_yorke_dimension(exponents: &[f64]) -> f64 {
+    if exponents.is_empty() || exponents[0] <= 0.0 {
+        return 0.0;
+    }
+    let mut partial = 0.0;
+    let mut j = 0usize;
+    for (idx, &lam) in exponents.iter().enumerate() {
+        if partial + lam >= 0.0 {
+            partial += lam;
+            j = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if j == 0 {
+        0.0
+    } else if j >= exponents.len() {
+        exponents.len() as f64
+    } else {
+        let denom = exponents[j].abs();
+        if denom > 1e-15 {
+            (j as f64) + partial / denom
+        } else {
+            j as f64
+        }
+    }
+}
+
+/// Incremental Benettin QR Lyapunov spectrum estimator that can run online
+/// alongside the live simulation or offline in batch mode.
+#[derive(Debug, Clone)]
+pub struct LyapunovEstimator {
+    pub cfg: AttractorConfig,
+    pub dt: f64,
+    pub state: [f64; 3],
+    pub q: [[f64; 3]; 3],
+    pub log_sums: [f64; 3],
+    pub total_time: f64,
+    pub step_count: u64,
+    pub qr_interval: u64,
+    pub escaped: bool,
+}
+
+impl LyapunovEstimator {
+    pub fn new(cfg: AttractorConfig) -> Self {
+        let dt = cfg.default_dt();
+        let qr_interval = if cfg.kind.is_discrete() { 1 } else { 10 };
+        let mut s = cfg.initial_state();
+        let warmup = if cfg.kind.is_discrete() { 500 } else { 2000 };
+        let mut escaped = false;
+        for _ in 0..warmup {
+            s = step_state(&cfg, s, dt);
+            if is_escaped(&cfg, s) {
+                escaped = true;
+                break;
+            }
+        }
+        Self {
+            cfg,
+            dt,
+            state: s,
+            q: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            log_sums: [0.0; 3],
+            total_time: 0.0,
+            step_count: 0,
+            qr_interval,
+            escaped,
+        }
+    }
+
+    pub fn advance(&mut self, steps: usize) {
+        if self.escaped {
+            return;
+        }
+        let dim = self.cfg.kind.phase_dim();
+        for _ in 0..steps {
+            let (ns, nq) = step_state_and_tangent(&self.cfg, self.state, self.q, self.dt);
+            if is_escaped(&self.cfg, ns) {
+                self.escaped = true;
+                return;
+            }
+            self.state = ns;
+            self.q = nq;
+            self.step_count += 1;
+            self.total_time += self.dt;
+            if self.step_count % self.qr_interval == 0 {
+                let norms = gram_schmidt(&mut self.q, dim);
+                for i in 0..dim {
+                    if norms[i] > 1e-300 && norms[i].is_finite() {
+                        self.log_sums[i] += norms[i].ln();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn spectrum(&self) -> LyapunovSpectrum {
+        let dim = self.cfg.kind.phase_dim();
+        let mut exponents = [0.0; 3];
+        if !self.escaped && self.total_time > 0.0 {
+            let inv_t = 1.0 / self.total_time;
+            for i in 0..dim {
+                exponents[i] = self.log_sums[i] * inv_t;
+            }
+            // Sort the active exponents descending for Kaplan-Yorke
+            if dim == 2 && exponents[1] > exponents[0] {
+                exponents.swap(0, 1);
+            } else if dim == 3 {
+                exponents.sort_by(|a, b| b.total_cmp(a));
+            }
+        }
+        let d_ky = if self.escaped {
+            0.0
+        } else {
+            kaplan_yorke_dimension(&exponents[..dim])
+        };
+        LyapunovSpectrum {
+            exponents,
+            dim,
+            kaplan_yorke_dim: d_ky,
+            total_time: self.total_time,
+            escaped: self.escaped,
+        }
+    }
+}
+
+/// Convenience batch Lyapunov spectrum computation.
+pub fn compute_lyapunov_spectrum(cfg: AttractorConfig, steps: usize) -> LyapunovSpectrum {
+    let mut est = LyapunovEstimator::new(cfg);
+    est.advance(steps);
+    est.spectrum()
+}
+
+/// Live twin-trajectory divergence tracker: starts two points separated by `eps0`
+/// on the attractor and records their separation |x_b(t) - x_a(t)| over time.
+#[derive(Debug, Clone)]
+pub struct TwinTracker {
+    pub cfg: AttractorConfig,
+    pub dt: f64,
+    pub eps0: f64,
+    pub state_a: [f64; 3],
+    pub state_b: [f64; 3],
+    pub elapsed_t: f64,
+    pub trail_a: Vec<f32>, // packed [x, y, z, age_or_metric]
+    pub trail_b: Vec<f32>,
+    pub divergence_history: Vec<f32>, // packed [t, log10_dist]
+    pub max_trail: usize,
+    pub max_history: usize,
+    pub escaped: bool,
+}
+
+impl TwinTracker {
+    pub fn new(cfg: AttractorConfig, eps0: f64, max_trail: usize, max_history: usize) -> Self {
+        let mut tracker = Self {
+            cfg,
+            dt: cfg.default_dt(),
+            eps0,
+            state_a: cfg.initial_state(),
+            state_b: cfg.initial_state(),
+            elapsed_t: 0.0,
+            trail_a: Vec::with_capacity(max_trail * 4),
+            trail_b: Vec::with_capacity(max_trail * 4),
+            divergence_history: Vec::with_capacity(max_history * 2),
+            max_trail,
+            max_history,
+            escaped: false,
+        };
+        tracker.reset_from_warmup();
+        tracker
+    }
+
+    /// Warm up onto the attractor, then place twin B at exact offset `eps0` along x.
+    pub fn reset_from_warmup(&mut self) {
+        let mut s = self.cfg.initial_state();
+        let warmup = if self.cfg.kind.is_discrete() { 200 } else { 1500 };
+        self.escaped = false;
+        for _ in 0..warmup {
+            s = step_state(&self.cfg, s, self.dt);
+            if is_escaped(&self.cfg, s) {
+                self.escaped = true;
+                break;
+            }
+        }
+        self.reset_at(s);
+    }
+
+    pub fn reset_at(&mut self, base_state: [f64; 3]) {
+        self.state_a = base_state;
+        self.state_b = [base_state[0] + self.eps0, base_state[1], base_state[2]];
+        self.elapsed_t = 0.0;
+        self.trail_a.clear();
+        self.trail_b.clear();
+        self.divergence_history.clear();
+        self.push_sample();
+    }
+
+    #[inline]
+    pub fn separation(&self) -> f64 {
+        let dx = self.state_b[0] - self.state_a[0];
+        let dy = self.state_b[1] - self.state_a[1];
+        let dz = self.state_b[2] - self.state_a[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    fn push_sample(&mut self) {
+        let na = self.cfg.normalize(self.state_a);
+        let nb = self.cfg.normalize(self.state_b);
+        if self.trail_a.len() >= self.max_trail * 4 {
+            self.trail_a.drain(0..4);
+            self.trail_b.drain(0..4);
+        }
+        self.trail_a.extend_from_slice(&[na[0], na[1], na[2], 0.0]);
+        self.trail_b.extend_from_slice(&[nb[0], nb[1], nb[2], 1.0]);
+
+        let dist = self.separation().max(1e-16);
+        if self.divergence_history.len() >= self.max_history * 2 {
+            self.divergence_history.drain(0..2);
+        }
+        self.divergence_history
+            .extend_from_slice(&[self.elapsed_t as f32, dist.log10() as f32]);
+    }
+
+    pub fn step(&mut self, substeps: usize) {
+        if self.escaped {
+            return;
+        }
+        for _ in 0..substeps {
+            self.state_a = step_state(&self.cfg, self.state_a, self.dt);
+            self.state_b = step_state(&self.cfg, self.state_b, self.dt);
+            if is_escaped(&self.cfg, self.state_a) || is_escaped(&self.cfg, self.state_b) {
+                self.escaped = true;
+                return;
+            }
+            self.elapsed_t += self.dt;
+            self.push_sample();
+        }
+    }
+}
