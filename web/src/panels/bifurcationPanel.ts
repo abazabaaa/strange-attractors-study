@@ -240,14 +240,21 @@ export class BifurcationPanel {
     ctx.fillText(`${meta.sweptSymbol} = ${currentParam.toFixed(2)}`, PAD_L, 15);
 
     const periodText =
-      detectedPeriod >= 1
-        ? detectedPeriod === 3 || detectedPeriod >= 5
-          ? `Period ${detectedPeriod} Window`
-          : `Period ${detectedPeriod}`
-        : "Chaos / Aperiodic";
-    const pillColor = detectedPeriod >= 1 ? "#34d399" : "#ff5c7c";
+      detectedPeriod < 0
+        ? "Measuring…"
+        : detectedPeriod >= 1
+          ? detectedPeriod === 3 || detectedPeriod >= 5
+            ? `Period ${detectedPeriod} Window`
+            : `Period ${detectedPeriod}`
+          : "Chaos / Aperiodic";
+    const pillColor =
+      detectedPeriod < 0 ? "#94a3b8" : detectedPeriod >= 1 ? "#34d399" : "#ff5c7c";
     const pillBg =
-      detectedPeriod >= 1 ? "rgba(52, 211, 153, 0.14)" : "rgba(255, 92, 124, 0.14)";
+      detectedPeriod < 0
+        ? "rgba(148, 163, 184, 0.14)"
+        : detectedPeriod >= 1
+          ? "rgba(52, 211, 153, 0.14)"
+          : "rgba(255, 92, 124, 0.14)";
     const textW = ctx.measureText(periodText).width;
     const pillX = PAD_L + 66;
     ctx.fillStyle = pillBg;

@@ -135,8 +135,12 @@ export class OverlayRenderer {
       }
     }
 
-    // Diegetic affordance: Hénon Cantor target reticle locked onto saddle H+
-    if (state.showCantorReticle && kind === 2 && !state.takensMode && camera.zoom2d < 6) {
+    // Diegetic affordance: Hénon Cantor target reticle locked onto saddle H+ (classic a≈1.4, b≈0.3)
+    const isClassicHenon =
+      kind === 2 &&
+      Math.abs(state.params[0] - 1.4) < 0.05 &&
+      Math.abs(state.params[1] - 0.3) < 0.05;
+    if (state.showCantorReticle && isClassicHenon && !state.takensMode && camera.zoom2d < 6) {
       this.drawCantorReticle(camera, mvp, phase);
     } else {
       this.lastReticleScreen = null;

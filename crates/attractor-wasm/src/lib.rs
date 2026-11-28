@@ -44,11 +44,12 @@ pub struct WasmStudyHandle {
     hero_state: [f64; 3],
     hero_trail_f64: Vec<[f64; 3]>,
     hero_trail: Vec<f32>,
+    hero_series_x: Vec<f32>,
     hero_crossings_uv: Vec<[f64; 2]>,
     hero_spark_phys: Option<[f64; 3]>,
     hero_spark: [f32; 6], // [norm_x, norm_y, norm_z, u, v, seq]
     hero_spark_seq: u32,
-    detected_period: u32,
+    detected_period: i32, // -1 = measuring, 0 = chaotic/aperiodic, 1..=8 = periodic
     takens_unfold_score: f32,
     view2d_cx: f64,
     view2d_cy: f64,
@@ -88,11 +89,12 @@ impl WasmStudyHandle {
             hero_state: cfg.initial_state(),
             hero_trail_f64: Vec::with_capacity(MAX_HERO_TRAIL),
             hero_trail: Vec::with_capacity(MAX_HERO_TRAIL * 4),
+            hero_series_x: Vec::with_capacity(512),
             hero_crossings_uv: Vec::with_capacity(MAX_HERO_CROSSINGS),
             hero_spark_phys: None,
             hero_spark: [0.0; 6],
             hero_spark_seq: 0,
-            detected_period: 0,
+            detected_period: -1,
             takens_unfold_score: 0.0,
             view2d_cx: 0.0,
             view2d_cy: 0.0,
@@ -266,18 +268,33 @@ impl WasmStudyHandle {
         self.repack_fixed_points();
 
         // Initialize single hero comet from settled walker 0 for visual storytelling,
-        // live synchronized 3D+2D Poincare piercing sparks, and single-trajectory period detection.
+        // smooth oscilloscope 1D x(t) wire, live 3D+2D Poincare sparks, and period detection.
         self.hero_trail_f64.clear();
         self.hero_trail.clear();
+        self.hero_series_x.clear();
         self.hero_crossings_uv.clear();
         self.hero_spark_phys = None;
         self.hero_spark = [0.0; 6];
         self.hero_spark_seq = 0;
-        self.detected_period = 0;
+        self.detected_period = -1;
         if let Some(&s0) = self.walkers.first() {
-            self.hero_state = s0;
-            self.hero_trail_f64.push(s0);
+            let mut hs = s0;
+            let inv_x = 1.0 / self.takens.x_scale;
+            let xc = self.takens.x_center;
+            // Prime 320 continuous samples so the 1D oscilloscope wire starts full & scrolls smoothly
+            for _ in 0..320 {
+                self.hero_series_x.push(((hs[0] - xc) * inv_x) as f32);
+                let nxt = step_state(&self.cfg, hs, self.dt);
+                if is_escaped(&self.cfg, nxt) {
+                    break;
+                }
+                hs = nxt;
+            }
+            self.hero_state = hs;
+            self.hero_trail_f64.push(hs);
         }
+        self.series_x.clear();
+        self.series_x.extend_from_slice(&self.hero_series_x);
         self.repack_hero_trail();
         self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
 
@@ -383,11 +400,10 @@ impl WasmStudyHandle {
             }
 
             self.total_points += generated as u64;
-            self.takens.recent_series(320, &mut self.series_x);
             self.takens_unfold_score = self.takens.unfolding_score(self.takens_tau);
         }
 
-        // Advance smooth single hero comet for storytelling & synchronized 3D<->2D Poincare sparks
+        // Advance smooth single hero comet for storytelling, smooth 1D x(t) wire, & 3D<->2D sparks
         let hero_steps = if twin_substeps > 0 {
             twin_substeps
         } else if self.cfg.kind.is_discrete() {
@@ -401,6 +417,8 @@ impl WasmStudyHandle {
             } else {
                 [0.0, 0.0]
             };
+            let inv_x = 1.0 / self.takens.x_scale;
+            let xc = self.takens.x_center;
             for _ in 0..hero_steps {
                 let prev = self.hero_state;
                 let next = step_state(&self.cfg, prev, self.dt);
@@ -409,6 +427,7 @@ impl WasmStudyHandle {
                 }
                 self.hero_state = next;
                 self.hero_trail_f64.push(next);
+                self.hero_series_x.push(((next[0] - xc) * inv_x) as f32);
                 let n = self.cfg.normalize_f64(next);
                 let m = self.cfg.point_metric(next);
                 self.hero_trail.extend_from_slice(&[
@@ -436,6 +455,12 @@ impl WasmStudyHandle {
                 self.hero_trail_f64.drain(0..excess);
                 self.hero_trail.drain(0..(excess * 4));
             }
+            if self.hero_series_x.len() > 320 {
+                let excess = self.hero_series_x.len() - 320;
+                self.hero_series_x.drain(0..excess);
+            }
+            self.series_x.clear();
+            self.series_x.extend_from_slice(&self.hero_series_x);
         }
 
         // Always allow Lyapunov refinement and twin divergence to advance even after
@@ -449,15 +474,18 @@ impl WasmStudyHandle {
             self.twin.step(twin_substeps);
         }
 
-        // Compute detected period gated by Lyapunov chaos check so chaotic orbits never false-positive
+        // Compute detected period gated by Lyapunov chaos check and sufficient settled crossings
+        // (-1 = still measuring, 0 = chaotic/aperiodic, 1..=8 = verified periodic orbit)
         if !self.escaped {
             let l1 = self.lyap.spectrum().exponents[0];
             if l1.is_finite() && l1 > CHAOS_LAMBDA_THRESHOLD {
                 self.detected_period = 0;
+            } else if self.hero_crossings_uv.len() < 20 {
+                self.detected_period = -1;
             } else {
                 let b = section_bounds(&self.cfg);
                 let max_tol = ((b[1] - b[0]).abs().max((b[3] - b[2]).abs())) * 0.008;
-                self.detected_period = estimate_orbit_period(&self.hero_crossings_uv, max_tol);
+                self.detected_period = estimate_orbit_period(&self.hero_crossings_uv, max_tol) as i32;
             }
         }
 

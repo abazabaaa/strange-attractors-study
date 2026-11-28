@@ -130,12 +130,16 @@ async function boot(): Promise<void> {
   // Real user engagement tracking for Mastery Game stars
   let userOrbitRadians = 0;
   let userZoomedHenon = false;
-  let userAdjustedTau = false;
+  let userScrubbedParam = false;
+  let userAdjustedTauKind: AttractorKind | null = null;
   let hasDraggedOnce = false;
   const visitedKinds = new Set<AttractorKind>([0]);
   let sparkCount = 0;
   let lastObservedSparkSeq = 0;
   let toastTimer = 0;
+  // Wall-clock step accumulator so Level II crosses t_pred identically at 30 Hz, 60 Hz, & 120 Hz
+  let twinStepAccum = 0;
+  let sweptResetFrames = 0;
 
   const sliderInputs: HTMLInputElement[] = [];
   const sliderReadouts: HTMLSpanElement[] = [];
@@ -185,16 +189,22 @@ async function boot(): Promise<void> {
   }
 
   function setSweptParamLive(value: number, fromUser: boolean): void {
-    if (fromUser) choreographer.cancel();
+    if (fromUser) {
+      choreographer.cancel();
+      userScrubbedParam = true;
+    }
     const meta = ATTRACTORS[kind];
     const idx = meta.sweptIndex;
     const spec = meta.params[idx];
     const clamped = clampParam(spec, value);
-    if (!fromUser && Math.abs(clamped - lastAppliedSwept) < 0.008) return;
+    // Avoid churning 157 full resets per sweep; quantize scripted updates to 0.035 steps
+    const quantTol = fromUser ? 0.002 : 0.035;
+    if (!fromUser && Math.abs(clamped - lastAppliedSwept) < quantTol) return;
     lastAppliedSwept = clamped;
     params[idx] = clamped;
     if (sliderInputs[idx]) sliderInputs[idx].value = String(clamped);
     if (sliderReadouts[idx]) sliderReadouts[idx].textContent = clamped.toFixed(spec.step < 0.05 ? 3 : 2);
+    sweptResetFrames = 2; // immediately seed 65k dense points so picture never flickers sparse!
     applyConfig(false);
   }
 
@@ -219,7 +229,7 @@ async function boot(): Promise<void> {
   function setTauLive(nextTau: number, fromUser: boolean): void {
     if (fromUser) {
       choreographer.cancel();
-      userAdjustedTau = true;
+      userAdjustedTauKind = kind;
     }
     const meta = ATTRACTORS[kind];
     const clamped = Math.max(meta.tauRange[0], Math.min(meta.tauRange[1], nextTau));
@@ -263,9 +273,11 @@ async function boot(): Promise<void> {
 
       input.addEventListener("input", () => {
         choreographer.cancel();
+        userScrubbedParam = true;
         const val = Number(input.value);
         params[idx] = val;
         readout.textContent = val.toFixed(spec.step < 0.05 ? 3 : 2);
+        sweptResetFrames = 2;
         applyConfig(!spec.swept);
       });
 
@@ -294,6 +306,11 @@ async function boot(): Promise<void> {
     lastTakensLen = -1;
     resetRingNext = true;
     clearNext = true;
+    // If switching back to Phase 3D while paused, seed one immediate batch so viewport never blanks!
+    if (paused && !takensMode) {
+      wasm.stepBatch(kind === 2 ? 48000 : 32000, 0);
+      sweptResetFrames = 1;
+    }
     updateAttractorTabsUI();
   }
 
@@ -342,6 +359,13 @@ async function boot(): Promise<void> {
     resizeAll();
   }
 
+  function setEps0UI(nextEps: number): void {
+    eps0 = nextEps;
+    document.querySelectorAll<HTMLButtonElement>(".eps-chip").forEach((c) => {
+      c.classList.toggle("active", Math.abs(Number(c.dataset.eps) - eps0) < eps0 * 0.1);
+    });
+  }
+
   function enterLevel(levelId: LevelId, playIntro = true): void {
     const def = getLevelDef(levelId);
     activeLevelId = def.id;
@@ -351,6 +375,18 @@ async function boot(): Promise<void> {
     tau = def.defaultTau ?? ATTRACTORS[kind].defaultTau;
     lastAppliedSwept = NaN;
     lastAppliedTau = NaN;
+    userAdjustedTauKind = null;
+    twinStepAccum = 0;
+
+    // Entering or replaying a story level unpauses playback and restores canonical ε₀ = 10⁻⁶ on Split
+    if (playIntro) {
+      paused = false;
+      btnPause.textContent = "Pause";
+      btnPause.classList.remove("active");
+      if (def.id === "split") {
+        setEps0UI(1e-6);
+      }
+    }
 
     chkTwins.checked = def.showTwins;
     chkFixed.checked = def.showFixedPoints;
@@ -397,6 +433,7 @@ async function boot(): Promise<void> {
       tau = ATTRACTORS[kind].defaultTau;
       lastAppliedSwept = NaN;
       lastAppliedTau = NaN;
+      userAdjustedTauKind = null;
       rebuildParameterControls();
       poincarePanel.resetView();
       camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
@@ -415,16 +452,18 @@ async function boot(): Promise<void> {
   });
 
   btnCantorDive.addEventListener("click", () => {
-    if (kind !== 2) {
-      kind = 2;
-      visitedKinds.add(2);
-      params = defaultParamsFor(2);
-      rebuildParameterControls();
-      applyConfig(true);
-    }
+    paused = false;
+    btnPause.textContent = "Pause";
+    btnPause.classList.remove("active");
+    // Always restore canonical Hénon (1.4, 0.3) so saddle H+ is guaranteed richly occupied!
+    kind = 2;
+    visitedKinds.add(2);
+    params = defaultParamsFor(2);
     takensMode = false;
+    rebuildParameterControls();
     camera.reset("2d");
     updateAttractorTabsUI();
+    applyConfig(true);
     choreographer.start("henon_dive", 2);
   });
 
@@ -434,6 +473,9 @@ async function boot(): Promise<void> {
       btnBifSweep.textContent = "▶ Sweep";
       return;
     }
+    paused = false;
+    btnPause.textContent = "Pause";
+    btnPause.classList.remove("active");
     const meta = ATTRACTORS[kind];
     const sp = meta.params[meta.sweptIndex];
     choreographer.start(kind === 1 ? "cascade" : "bifurc_sweep", kind, [sp.min, sp.max]);
@@ -447,7 +489,7 @@ async function boot(): Promise<void> {
 
   btnPause.addEventListener("click", () => {
     paused = !paused;
-    if (paused) choreographer.cancel();
+    // Freeze choreography clock on Pause instead of destroying the active story demo!
     btnPause.textContent = paused ? "Resume" : "Pause";
     btnPause.classList.toggle("active", paused);
   });
@@ -500,6 +542,10 @@ async function boot(): Promise<void> {
 
   viewport.addEventListener("contextmenu", (e) => e.preventDefault());
   viewport.addEventListener("pointerdown", (e) => {
+    // Never capture pointer clicks meant for floating buttons or HUD controls inside viewport!
+    if ((e.target as HTMLElement | null)?.closest("button, input, .goals-hud, .story-pill")) {
+      return;
+    }
     const rect = viewport.getBoundingClientRect();
     const lx = e.clientX - rect.left;
     const ly = e.clientY - rect.top;
@@ -507,6 +553,9 @@ async function boot(): Promise<void> {
     // Clicking directly on the pulsing Hénon Cantor reticle triggers the 60fps fractal dive!
     const reticle = overlay.getCantorReticleScreen();
     if (reticle && Math.hypot(lx - reticle[0], ly - reticle[1]) <= 34) {
+      paused = false;
+      btnPause.textContent = "Pause";
+      btnPause.classList.remove("active");
       choreographer.start("henon_dive", 2);
       return;
     }
@@ -663,7 +712,7 @@ async function boot(): Promise<void> {
       bifurcDirty = true;
     }
 
-    // 3. Step WASM engine
+    // 3. Step WASM engine with wall-clock time-accumulated twin stepping (identical timing at 30/60/120 Hz!)
     const centered2d = kind === 2 && !takensMode;
     const densityGain = choreo.densityGain;
     const needDensity =
@@ -671,19 +720,29 @@ async function boot(): Promise<void> {
     let steppedBatch = false;
 
     if (!paused) {
-      const baseBatch = kind === 2 ? 32000 : 20000;
+      // On parameter sweep resets, burst a rich 64k sample batch so transitions stay silky-dense
+      const baseBatch = sweptResetFrames > 0 ? 64000 : kind === 2 ? 32000 : 20000;
+      if (sweptResetFrames > 0) sweptResetFrames--;
       const batch =
         densityGain <= 0.01
           ? 0
           : needDensity || takensMode
             ? Math.max(1000, Math.round(baseBatch * densityGain))
             : 0;
-      const baseTwin = kind === 2 ? 1 : 4;
-      const twinSubsteps = chkTwins.checked ? Math.max(1, Math.round(baseTwin * choreo.twinSpeed)) : 0;
+      let twinSubsteps = 0;
+      if (chkTwins.checked) {
+        const stepsPerSec = kind === 2 ? 45 : 240; // Lorenz dt=0.005 -> 240*2.2*0.005 = 2.64 t/s -> crosses t_pred=15.2 at ~5.8s at ANY fps!
+        twinStepAccum += dtSec * stepsPerSec * choreo.twinSpeed;
+        twinSubsteps = Math.min(64, Math.floor(twinStepAccum));
+        twinStepAccum -= twinSubsteps;
+      }
       wasm.stepBatch(batch, twinSubsteps);
       steppedBatch = batch > 0;
       panelsDirty = true;
       poincareDirty = true;
+    } else if (sweptResetFrames > 0) {
+      steppedBatch = true;
+      sweptResetFrames = 0;
     }
 
     // 4. Render WebGPU HDR density field (or zero-flicker 524k ring reprojection)
@@ -709,7 +768,6 @@ async function boot(): Promise<void> {
         resetRingNext = false;
       }
     } else if (densityGain <= 0.01 && resetRingNext) {
-      // Pure single-comet opening beat of Level I (clear HDR buffer so hero comet shines alone!)
       gpuRenderer.render(EMPTY_BATCH, {
         mvp,
         paletteId: kind,
@@ -742,9 +800,26 @@ async function boot(): Promise<void> {
     const twins = wasm.getTwinTrails();
     const hero = wasm.getHeroTrail();
     const heroSpark = wasm.getHeroSpark();
+    // Only count visible 3D continuous-flow piercings toward the Slice goal (never Hénon iterates!)
     if (heroSpark.seq > lastObservedSparkSeq) {
-      sparkCount += heroSpark.seq - lastObservedSparkSeq;
+      const delta = heroSpark.seq - lastObservedSparkSeq;
       lastObservedSparkSeq = heroSpark.seq;
+      if (kind !== 2 && chkPoincare.checked && !poincareBox.classList.contains("hidden")) {
+        sparkCount += delta;
+      }
+    }
+
+    const tel = wasm.getTelemetry();
+
+    // Sync Level II Split narration directly to live telemetry so caption never contradicts twins
+    if (choreo.active && choreo.demo === "split") {
+      if (tel.tPredHorizon > 0 && tel.twinElapsedT >= tel.tPredHorizon && tel.twinSeparation >= 1.5) {
+        storyCaption.textContent = "Past t_pred — chaos tears them onto opposite wings";
+      } else if (tel.twinSeparation > 1e-2) {
+        storyCaption.textContent = "Exponential growth e^(λ₁·t) approaching horizon t_pred...";
+      } else {
+        storyCaption.textContent = `Cyan & Coral start ${eps0.toExponential(0)} apart — indistinguishable...`;
+      }
     }
 
     overlay.render({
@@ -769,8 +844,6 @@ async function boot(): Promise<void> {
       showOrbitHint: activeLevelId === "shape" && !hasDraggedOnce && !choreo.active,
       showCantorReticle: kind === 2 && !takensMode && (activeLevelId === "slice" || activeLevelId === "lab"),
     });
-
-    const tel = wasm.getTelemetry();
 
     // 6. Render Visible Secondary Panels
     if (!bifBox.classList.contains("hidden") && (bifurcDirty || frameCounter % 3 === 0)) {
@@ -846,9 +919,11 @@ async function boot(): Promise<void> {
         visiblePoints: visiblePts,
         telemetry: tel,
         sparkCount,
+        demoActive: choreo.active,
         userOrbitRadians,
         userZoomedHenon,
-        userAdjustedTau,
+        userScrubbedParam,
+        userAdjustedTauKind,
         visitedKinds,
       });
       if (unlocked.length > 0) {

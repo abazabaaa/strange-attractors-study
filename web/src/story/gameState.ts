@@ -17,9 +17,11 @@ export interface GameObservation {
   visiblePoints: number;
   telemetry: TelemetrySnapshot;
   sparkCount: number;
+  demoActive: boolean;
   userOrbitRadians: number;
   userZoomedHenon: boolean;
-  userAdjustedTau: boolean;
+  userScrubbedParam: boolean;
+  userAdjustedTauKind: AttractorKind | null;
   visitedKinds: ReadonlySet<AttractorKind>;
 }
 
@@ -60,7 +62,7 @@ export class MasteryGameState {
       }
     };
 
-    const { telemetry: tel, kind, params } = obs;
+    const { telemetry: tel, kind, params, demoActive } = obs;
 
     // --- Level I · Shape ---
     if (obs.userOrbitRadians >= 0.45) {
@@ -70,6 +72,8 @@ export class MasteryGameState {
       unlock("shape-worlds", "★★ 3 Attractors");
     }
     if (
+      !demoActive &&
+      obs.userOrbitRadians >= 0.45 &&
       kind === 0 &&
       !obs.takensMode &&
       Math.abs(obs.pitch) <= 0.22 &&
@@ -89,6 +93,7 @@ export class MasteryGameState {
       unlock("split-horizon", "★ Cross t_pred");
     }
     if (
+      !demoActive &&
       kind === 0 &&
       tel.lambda1 > CHAOS_LAMBDA_THRESHOLD &&
       tel.eps0 <= 1.05e-8 &&
@@ -97,6 +102,8 @@ export class MasteryGameState {
       unlock("split-precision", "★★ Buy Time (t ≥ 20)");
     }
     if (
+      !demoActive &&
+      obs.userScrubbedParam &&
       kind === 0 &&
       params[1] < 25.0 &&
       !tel.escaped &&
@@ -114,22 +121,30 @@ export class MasteryGameState {
     if (kind === 2 && !obs.takensMode && obs.zoom2d >= 15) {
       unlock("slice-dive", "★★ Cantor Dive");
     }
-    if (kind === 2 && !obs.takensMode && obs.zoom2d >= 250 && obs.userZoomedHenon) {
+    if (!demoActive && kind === 2 && !obs.takensMode && obs.zoom2d >= 250 && obs.userZoomedHenon) {
       unlock("slice-microscope", "★★★ 250× Microscope");
     }
 
-    // --- Level IV · Cascade ---
-    if (kind === 1 && tel.detectedPeriod === 2) {
+    // --- Level IV · Cascade (requires user scrub + settled period detection!) ---
+    if (!demoActive && obs.userScrubbedParam && kind === 1 && tel.detectedPeriod === 2) {
       unlock("cascade-p2", "★ Lock Period 2");
     }
-    if (kind === 1 && tel.detectedPeriod === 4) {
+    if (!demoActive && obs.userScrubbedParam && kind === 1 && tel.detectedPeriod === 4) {
       unlock("cascade-p4", "★★ Lock Period 4");
     }
-    // Master goal: discover a real periodic window (Period >= 3) INSIDE the chaotic parameter zone!
-    const inRosslerChaosZone = kind === 1 && params[2] > 4.4;
-    const inHenonChaosZone = kind === 2 && params[0] > 1.08;
+    // Master goal: verified periodic island INSIDE a calibrated chaotic parameter family
+    // (Rössler a≈0.2, b≈0.2, c > 4.4 e.g. c≈5.29 Period-3; or Hénon b≈0.3, a > 1.08)
+    const inCalibratedRosslerChaos =
+      kind === 1 &&
+      Math.abs(params[0] - 0.2) < 0.02 &&
+      Math.abs(params[1] - 0.2) < 0.02 &&
+      params[2] > 4.4;
+    const inCalibratedHenonChaos =
+      kind === 2 && Math.abs(params[1] - 0.3) < 0.02 && params[0] > 1.08;
     if (
-      (inRosslerChaosZone || inHenonChaosZone) &&
+      !demoActive &&
+      obs.userScrubbedParam &&
+      (inCalibratedRosslerChaos || inCalibratedHenonChaos) &&
       !tel.escaped &&
       tel.detectedPeriod >= 3 &&
       tel.lambda1 <= CHAOS_LAMBDA_THRESHOLD
@@ -137,18 +152,31 @@ export class MasteryGameState {
       unlock("cascade-window", "★★★ Eye of the Storm");
     }
 
-    // --- Level V · Shadow ---
-    if (obs.takensMode && kind === 0 && tel.takensUnfoldScore >= 0.65 && obs.userAdjustedTau) {
+    // --- Level V · Shadow (requires user tuning tau on the CURRENT attractor!) ---
+    if (
+      !demoActive &&
+      obs.takensMode &&
+      kind === 0 &&
+      obs.userAdjustedTauKind === 0 &&
+      tel.takensUnfoldScore >= 0.65
+    ) {
       unlock("shadow-unfold", "★ Unfold Lorenz");
     }
-    if (obs.takensMode && kind === 0 && tel.takensUnfoldScore >= 0.78 && obs.userAdjustedTau) {
+    if (
+      !demoActive &&
+      obs.takensMode &&
+      kind === 0 &&
+      obs.userAdjustedTauKind === 0 &&
+      tel.takensUnfoldScore >= 0.78
+    ) {
       unlock("shadow-peak", "★★ Peak Clarity");
     }
     if (
+      !demoActive &&
       obs.takensMode &&
       (kind === 1 || kind === 2) &&
-      tel.takensUnfoldScore >= 0.80 &&
-      obs.userAdjustedTau
+      obs.userAdjustedTauKind === kind &&
+      tel.takensUnfoldScore >= 0.80
     ) {
       unlock("shadow-blind", "★★★ Blind Master");
     }
