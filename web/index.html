@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:,">
     <title>Strange Attractors — Interactive Visual Story & Mastery Lab</title>
   </head>
   <body>
@@ -14,7 +15,7 @@
           <span id="backend-badge" class="badge">WebGPU HDR</span>
         </div>
 
-        <div class="switcher" role="tablist" aria-label="Attractor selector">
+        <div class="switcher" role="group" aria-label="Attractor selector">
           <button class="tab active" data-kind="0">Lorenz</button>
           <button class="tab" data-kind="1">Rössler</button>
           <button class="tab" data-kind="2">Hénon</button>
@@ -40,33 +41,36 @@
 
       <div class="workbench">
         <div class="main-col">
-          <div id="viewport" class="viewport">
-            <canvas id="gpu-canvas"></canvas>
-            <canvas id="overlay-canvas"></canvas>
+          <div class="stage">
+            <div id="viewport" class="viewport" tabindex="0" role="region" aria-label="Attractor view" aria-describedby="camera-keys">
+              <canvas id="gpu-canvas"></canvas>
+              <canvas id="overlay-canvas"></canvas>
+              <span id="camera-keys" class="camera-keys">Arrow keys rotate in 3D or pan in 2D. Shift + arrows pan. + and − zoom. Home resets the view.</span>
 
-            <!-- Minimal floating 1-line whisper bar (replaces dense text walls!) -->
-            <div id="story-pill" class="story-pill">
-              <span id="story-dot" class="story-dot"></span>
-              <span id="story-caption">One deterministic path — never repeating</span>
-              <span id="story-progress-bar" class="story-progress"></span>
+              <!-- Floating quick Cantor Dive button on Hénon in Level III/Lab -->
+              <button id="btn-cantor-dive" class="floating-action hidden">
+                ◎ Dive Into Cantor Layers
+              </button>
+
+              <!-- Compact 3D Scientific Orientation Presets (Home / Top / Edge-On) -->
+              <div id="view-presets" class="view-presets" role="group" aria-label="Camera views">
+                <button class="preset-btn" data-preset="home" title="Default 3D view">Home</button>
+                <button class="preset-btn" data-preset="top" title="Overhead view">Top</button>
+                <button class="preset-btn" data-preset="edge" title="Edge-on 2.06D view">Edge</button>
+              </div>
             </div>
 
-            <!-- Compact interactive Mastery Goals HUD (3 progressive stars per level) -->
-            <div id="goals-hud" class="goals-hud"></div>
+            <div class="story-hud">
+              <div id="unlock-toast" class="unlock-toast hidden" role="status"></div>
+              <!-- Minimal floating 1-line whisper bar (replaces dense text walls!) -->
+              <div id="story-pill" class="story-pill">
+                <span id="story-dot" class="story-dot"></span>
+                <span id="story-caption">One deterministic path — never repeating</span>
+                <span id="story-progress-bar" class="story-progress"></span>
+              </div>
 
-            <!-- Celebration toast when a real mathematical goal unlocks -->
-            <div id="unlock-toast" class="unlock-toast hidden"></div>
-
-            <!-- Floating quick Cantor Dive button on Hénon in Level III/Lab -->
-            <button id="btn-cantor-dive" class="floating-action hidden">
-              ◎ Dive Into Cantor Layers
-            </button>
-
-            <!-- Compact 3D Scientific Orientation Presets (Home / Top / Edge-On) -->
-            <div id="view-presets" class="view-presets" role="group" aria-label="Camera views">
-              <button class="preset-btn" data-preset="home" title="Default 3D view">Home</button>
-              <button class="preset-btn" data-preset="top" title="Overhead view">Top</button>
-              <button class="preset-btn" data-preset="edge" title="Edge-on 2.06D view">Edge</button>
+              <!-- Compact interactive Mastery Goals HUD (3 progressive stars per level) -->
+              <div id="goals-hud" class="goals-hud"></div>
             </div>
           </div>
 
@@ -167,7 +171,7 @@
             </div>
             <div class="slider-row">
               <label for="tau-slider">Lag τ</label>
-              <input id="tau-slider" type="range" min="0.01" max="0.35" step="0.005" value="0.14" />
+              <input id="tau-slider" aria-label="Delay lag τ" type="range" min="0.01" max="0.35" step="0.005" value="0.14" />
               <span id="unfold-pct" class="mono-val accent">0%</span>
             </div>
             <div class="mini-plot">

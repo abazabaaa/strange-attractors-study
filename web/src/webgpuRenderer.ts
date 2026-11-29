@@ -4,6 +4,7 @@
 // 3. Full-res rgba16float HDR resolve + quarter-res soft-knee separable Gaussian bloom
 // 4. Display P3 AgX-style tone mapping + device-loss recovery + fresh-canvas Canvas2D fallback
 
+import { CanvasDensityRaster, DENSITY_PALETTES } from "./densityRaster";
 import bloomBlurWgsl from "./shaders/bloom_blur.wgsl?raw";
 import resolveWgsl from "./shaders/resolve.wgsl?raw";
 import splatWgsl from "./shaders/splat.wgsl?raw";
@@ -101,6 +102,7 @@ export class WebGpuAttractorRenderer {
   // Persistent GPU ring buffer state (mirrored in CPU fallback for Canvas2D)
   private ringHead = 0;
   private ringCount = 0;
+  private canvasRaster: CanvasDensityRaster | null = null;
   private fallbackRing: Float32Array | null = null;
   // Compact 4,096-point probe ring to measure in-frustum visible fraction without GPU readback
   private readonly probeRing = new Float32Array(PROBE_RING_CAPACITY * 4);
@@ -108,8 +110,9 @@ export class WebGpuAttractorRenderer {
   private probeCount = 0;
 
   // Pre-allocated uniform staging buffers (zero per-frame GC)
-  private readonly splatUniformBufData = new ArrayBuffer(96);
+  private readonly splatUniformBufData = new ArrayBuffer(160);
   private readonly splatUniformF32 = new Float32Array(this.splatUniformBufData, 0, 20);
+  private readonly splatColors = new Float32Array(this.splatUniformBufData, 96, 16);
   private readonly splatUniformU32 = new Uint32Array(this.splatUniformBufData, 80, 4);
   private readonly resolveUniformData = new Float32Array(8);
   private readonly toneUniformData = new Float32Array(4);
@@ -163,7 +166,7 @@ export class WebGpuAttractorRenderer {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.splatUniformBuf = this.device.createBuffer({
-        size: 96, // mat4 (64) + vec4<f32> (16) + vec4<u32> (16)
+        size: this.splatUniformBufData.byteLength,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       this.resolveUniformBuf = this.device.createBuffer({
@@ -260,6 +263,8 @@ export class WebGpuAttractorRenderer {
       throw new Error("Neither WebGPU nor 2D canvas context could be acquired");
     }
     this.ctx2d = ctx2d;
+    // Zero-hit pixels stay transparent; match the raster's linear-light black level.
+    this.canvas.style.backgroundColor = "#141924";
     const prevProbeCount = this.probeCount;
     this.fallbackRing = new Float32Array(65_536 * 4);
     if (prevProbeCount > 0) {
@@ -299,6 +304,7 @@ export class WebGpuAttractorRenderer {
     this.bloomH = Math.max(1, Math.ceil(h / 4));
     this.canvas.width = w;
     this.canvas.height = h;
+    if (this.ctx2d) this.canvasRaster = new CanvasDensityRaster(this.ctx2d.createImageData(w, h));
     this.needsClear = true;
     this.visibleAccumPoints = 0;
 
@@ -532,6 +538,7 @@ export class WebGpuAttractorRenderer {
       this.visibleAccumPoints += countVisibleInFrustum(points, uploadCount, opts.mvp);
     }
 
+    this.splatColors.set(DENSITY_PALETTES[opts.paletteId]);
     this.splatUniformF32.set(opts.mvp, 0);
     this.splatUniformF32[16] = this.width;
     this.splatUniformF32[17] = this.height;
@@ -633,7 +640,8 @@ export class WebGpuAttractorRenderer {
     clear: boolean
   ): void {
     const ctx = this.ctx2d;
-    if (!ctx) return;
+    const raster = this.canvasRaster;
+    if (!ctx || !raster) return;
 
     // Maintain a compact CPU ring buffer for zero-blank paused/orbit reprojection in 2D fallback
     if (this.fallbackRing && uploadCount > 0) {
@@ -650,16 +658,11 @@ export class WebGpuAttractorRenderer {
       this.ringCount = Math.min(this.ringCount + uploadCount, cap);
     }
 
-    if (clear) {
-      ctx.globalCompositeOperation = "source-over";
-      ctx.fillStyle = "#080c16";
-      ctx.fillRect(0, 0, this.width, this.height);
-    }
+    if (clear) raster.clear();
 
     const srcBuf = clear && this.fallbackRing ? this.fallbackRing : points;
     const count = clear ? this.ringCount : uploadCount;
     const m = opts.mvp;
-    ctx.globalCompositeOperation = "lighter";
     let drawn = 0;
     for (let i = 0; i < count; i++) {
       const px = srcBuf[i * 4];
@@ -674,19 +677,15 @@ export class WebGpuAttractorRenderer {
       const ndcX = x / w;
       const ndcY = y / w;
       if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1) continue;
-      const sx = (ndcX * 0.5 + 0.5) * this.width;
-      const sy = (0.5 - ndcY * 0.5) * this.height;
-      const hue =
-        opts.paletteId === 0
-          ? 210 - metric * 190
-          : opts.paletteId === 1
-            ? 235 - metric * 200
-            : 265 - metric * 215;
-      ctx.fillStyle = `hsla(${hue.toFixed(0)}, 88%, 62%, 0.14)`;
-      ctx.fillRect(sx, sy, 1.3, 1.3);
+      const sx = (ndcX * 0.5 + 0.5) * this.width - 0.5;
+      const sy = (0.5 - ndcY * 0.5) * this.height - 0.5;
+      const depth = opts.depthCue === false ? 1 : Math.max(0.64, Math.min(1.24, 1.36 - 0.13 * w));
+      raster.splat(sx, sy, metric, opts.paletteId, depth);
       drawn++;
     }
     this.visibleAccumPoints += drawn;
-    ctx.globalCompositeOperation = "source-over";
+    if (clear || drawn > 0) {
+      ctx.putImageData(raster.resolve(opts.exposure, opts.gamma, opts.densityScale), 0, 0);
+    }
   }
 }

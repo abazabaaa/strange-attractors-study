@@ -287,6 +287,21 @@ export class BifurcationPanel {
 
     ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "#94a3b8";
+    // Name the sampled observable as well as the swept parameter. These are the
+    // quantities emitted by compute_bifurcation_column for each system.
+    const observable = ["z", "−y on Σ", "xₙ"][kind];
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.translate(11, PAD_T + bifH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(observable, 0, 0);
+    ctx.restore();
+    ctx.textAlign = "right";
+    ctx.fillText(String(Number(valMax.toFixed(1))), PAD_L - 4, PAD_T + 6);
+    ctx.fillText(String(Number(valMin.toFixed(1))), PAD_L - 4, PAD_T + bifH);
+    ctx.textAlign = "center";
+    ctx.fillText(meta.sweptSymbol, PAD_L + plotW / 2, this.cssH - 5);
+    ctx.textAlign = "left";
     ctx.fillText("λ₁", 8, lyapTop + 10);
     ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
     ctx.fillText("0", 26, zeroY + 3);

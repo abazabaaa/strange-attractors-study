@@ -329,6 +329,8 @@ async function boot(): Promise<void> {
 
       const input = document.createElement("input");
       input.type = "range";
+      input.id = `attractor-parameter-${idx}`;
+      label.htmlFor = input.id;
       input.min = String(spec.min);
       input.max = String(spec.max);
       input.step = String(spec.step);
@@ -358,8 +360,12 @@ async function boot(): Promise<void> {
   }
 
   function updateAttractorTabsUI(): void {
+    btnModeToggle.textContent = takensMode ? "Takens 3D" : kind === 2 ? "Phase 2D" : "Phase 3D";
+    btnModeToggle.setAttribute("aria-pressed", String(takensMode));
     document.querySelectorAll<HTMLButtonElement>(".tab").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.kind) === kind);
+      const selected = Number(b.dataset.kind) === kind;
+      b.classList.toggle("active", selected);
+      b.setAttribute("aria-pressed", String(selected));
     });
     const showDive = kind === 2 && !takensMode && (activeLevelId === "slice" || activeLevelId === "lab");
     btnCantorDive.classList.toggle("hidden", !showDive);
@@ -368,7 +374,6 @@ async function boot(): Promise<void> {
   }
 
   function updateTakensToggleUI(): void {
-    btnModeToggle.textContent = takensMode ? "Takens 3D" : "Phase 3D";
     btnModeToggle.classList.toggle("active", takensMode);
     camera.reset(kind === 2 && !takensMode ? "2d" : "3d");
     syncView2d(false, true);
@@ -387,6 +392,7 @@ async function boot(): Promise<void> {
     levelButtonsRoot.querySelectorAll<HTMLButtonElement>(".level-btn").forEach((btn) => {
       const id = btn.dataset.level as LevelId;
       btn.classList.toggle("active", id === activeLevelId);
+      btn.setAttribute("aria-pressed", String(id === activeLevelId));
       const starsSpan = btn.querySelector(".level-stars");
       if (starsSpan) {
         const s = game.levelStars(id);
@@ -633,6 +639,44 @@ async function boot(): Promise<void> {
       probe.count
     );
   }
+
+  viewport.addEventListener("keydown", (event) => {
+    if (event.target !== viewport || event.altKey || event.ctrlKey || event.metaKey) return;
+    const w = viewport.clientWidth;
+    const h = viewport.clientHeight;
+    const step = Math.min(w, h) / 15;
+    let dx = 0;
+    let dy = 0;
+    let zoom = 1;
+    switch (event.key) {
+      case "ArrowLeft": dx = -step; break;
+      case "ArrowRight": dx = step; break;
+      case "ArrowUp": dy = -step; break;
+      case "ArrowDown": dy = step; break;
+      case "+":
+      case "=": zoom = 1 / 1.2; break;
+      case "-": zoom = 1.2; break;
+      case "Home":
+        event.preventDefault();
+        btnResetView.click();
+        return;
+      default: return;
+    }
+    event.preventDefault();
+    choreographer.cancel();
+    if (zoom !== 1) {
+      camera.zoom(zoom);
+      if (kind === 2 && !takensMode && camera.zoom2d > 4) userZoomedHenon = true;
+    } else if (event.shiftKey || camera.mode === "2d") {
+      camera.pan(dx, dy, h);
+    } else {
+      userOrbitRadians += camera.orbit(dx, dy, w, h);
+      hasDraggedOnce = true;
+    }
+    camera.stopInertia();
+    syncView2d(true, false);
+    clearNext = true;
+  });
 
   // Unified viewport gesture controller (quaternion trackball, depth-locked screen-basis pan,
   // multi-touch pinch/pan, macOS trackpad wheel normalization, tap-only reticle dive)

@@ -126,8 +126,8 @@ export class DivergencePanel {
     ctx.fillStyle = "#94a3b8";
     ctx.fillText("log₁₀|Δx(t)|", PAD_L, 12);
     ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
-    ctx.fillText("10²", 6, PAD_T + 8);
-    ctx.fillText(`10${Math.round(logEps)}`, 4, mapY(logEps) + 3);
+    ctx.fillText(String(yMax), 6, PAD_T + 8);
+    ctx.fillText(String(Math.round(logEps)), 4, mapY(logEps) + 3);
     ctx.fillText(`t = ${tel.twinElapsedT.toFixed(1)}`, PAD_L + plotW - 50, this.cssH - 4);
   }
 }
